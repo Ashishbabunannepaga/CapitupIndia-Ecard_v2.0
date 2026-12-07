@@ -89,7 +89,7 @@ SECTIONS = {
 }
 nav = {sec: [PAGES[k] for k in keys if auth.can_see(k)] for sec, keys in SECTIONS.items()}
 nav = {sec: pages for sec, pages in nav.items() if pages}
-current = st.navigation(nav, position="sidebar" if role != auth.EMPLOYEE else "hidden")
+current = st.navigation(nav, position="sidebar" if role != auth.EMPLOYEE else "hidden", expanded=True)
 
 # --- SIDEBAR -----------------------------------------------------------------------------------------
 with st.sidebar:

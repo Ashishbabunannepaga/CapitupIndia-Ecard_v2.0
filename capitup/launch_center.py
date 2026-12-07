@@ -24,7 +24,6 @@ from email.utils import formataddr, make_msgid
 import pandas as pd
 import pymongo
 import streamlit as st
-import streamlit.components.v1 as components
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSET_DIR = os.path.join(APP_DIR, "assets", "launch")
@@ -573,7 +572,8 @@ def render_launch_center(db, helpers):
         out = body.replace("cid:logo_image", _data_uri(logo_b, "image/png") if logo_b else "")
         if banner: out = out.replace("cid:launch_banner", _data_uri(banner, "image/jpeg"))
         if thumb_b: out = out.replace("cid:video_thumb", _data_uri(thumb_b, "image/jpeg"))
-        components.html(out, height=900, scrolling=True)
+        from capitup.ui import html_frame
+        html_frame(out, height=900)
 
     smtp_ok = "smtp" in st.secrets
 

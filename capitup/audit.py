@@ -22,7 +22,7 @@ def _digest(prev: str, entry: dict) -> str:
     return hashlib.sha256(f"{prev}|{body}".encode()).hexdigest()
 
 
-def log(action: str, target: str = "", **details) -> None:
+def log(action: str, target: str = "", /, **details) -> None:
     """Record who did what. Never raises: an audit failure must not block HR's work."""
     try:
         db = get_db()

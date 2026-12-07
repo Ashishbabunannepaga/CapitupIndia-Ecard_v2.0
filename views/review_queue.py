@@ -104,7 +104,7 @@ def render():
     st.caption(f"{n:,} card(s) waiting" + (f" of {total:,}" if n != total else ""))
     page_size = 10
     pages = max(1, -(-n // page_size))
-    page = st.number_input("Page", 1, pages, 1, key="rq_page") if pages > 1 else 1
+    page = st.columns([1, 5])[0].number_input(f"Page (of {pages})", 1, pages, 1, key="rq_page") if pages > 1 else 1
     docs = list(db.unassigned_cards.find(q, {"pdf_binary": 0}).sort("created_at", 1)
                 .skip((page - 1) * page_size).limit(page_size))
 
@@ -120,7 +120,11 @@ def render():
                 ui.show_pills([x for x in [doc.get("insurer"), doc.get("tpa")] if x], "blue")
                 st.write("Members: " + (", ".join(doc.get("member_names", [])) or "not read"))
                 st.write("Card numbers: " + (", ".join(doc.get("card_nos", [])) or "not read"))
-                st.caption(f"From {doc.get('source')} page(s) {', '.join(map(str, doc.get('pages', [])))}")
+                if doc.get("source"):
+                    where = f"From {doc['source']}"
+                    if doc.get("pages"):
+                        where += f", page(s) {', '.join(map(str, doc['pages']))}"
+                    st.caption(where)
             with c3:
                 sugg = suggest(doc)
                 options = [s[0] for s in sugg]

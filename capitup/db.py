@@ -61,4 +61,5 @@ def init_db():
     _index(db.audit, [("action", A), ("ts", A)])
     _index(db.approvals, [("status", A), ("requested_at", A)])
     _index(db.pending_uploads, "created_at")
+    _index(db.otp_requests, "ts", expireAfterSeconds=3600)
     return True

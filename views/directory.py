@@ -35,7 +35,7 @@ def _filters(coll, prefix):
 def _pager(total, key):
     pages = max(1, -(-total // PAGE))
     c1, c2 = st.columns([1, 4])
-    page = c1.number_input("Page", 1, pages, 1, key=key) if pages > 1 else 1
+    page = c1.number_input(f"Page (of {pages})", 1, pages, 1, key=key) if pages > 1 else 1
     c2.caption(f"{total:,} record(s) · page {page} of {pages}")
     return (page - 1) * PAGE
 

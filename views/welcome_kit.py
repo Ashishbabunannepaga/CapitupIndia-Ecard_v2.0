@@ -109,11 +109,10 @@ def _assets_and_form(policy):
 def _sync_directory(company, policy):
     with st.container(border=True):
         st.markdown("**Employee e-mail list**")
-        c1, c2 = st.columns([3, 1])
-        up = c1.file_uploader("Mapping sheet (CSV or Excel)", type=["csv", "xlsx"], key="t6_map_up")
-        c2.download_button("Template", template_xlsx(["Employee ID", "Name", "E-mail", "Relationship"],
+        up = st.file_uploader("Mapping sheet (CSV or Excel)", type=["csv", "xlsx"], key="t6_map_up")
+        st.download_button("Download a blank template", template_xlsx(["Employee ID", "Name", "E-mail", "Relationship"],
                                                      [["EMP001", "Asha Rao", "asha.rao@client.com", "Self"]]),
-                           file_name="Email_List_Template.xlsx", icon=":material/table:", width="stretch")
+                           file_name="Email_List_Template.xlsx", icon=":material/table:", type="tertiary")
         if not up:
             return
         df = read_sheet(up)
@@ -228,10 +227,10 @@ def render():
             html_in = st.text_area("HTML template", value=WELCOME_KIT_TEMPLATE.replace("<!-- LOGO -->", logo_tag),
                                    height=180, key="t6_html_tmpl")
             if st.toggle("Live preview", key="prev_t6"):
-                st.components.v1.html(render_welcome_body(
+                ui.html_frame(render_welcome_body(
                     html_in, st.session_state.get("username", ""), "MOCK-101", company, policy or "POLICY-NO", dline,
                     _corr_link("Employee", "MOCK101", "POLICY-NO"), period or "[policy period]", tpa),
-                    height=460, scrolling=True)
+                    height=460)
     with right:
         _sync_directory(company, policy)
         q, ready, missing = _queue(policy)

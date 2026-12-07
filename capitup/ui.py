@@ -32,7 +32,7 @@ _CSS = f"""
 [data-testid="stSidebar"] a[aria-current="page"] {{ background:rgba(194,155,56,.18); border-left:3px solid {GOLD}; }}
 [data-testid="stSidebar"] button[kind="secondary"] {{ background:transparent; border:1px solid rgba(255,255,255,.25); }}
 [data-testid="stSidebar"] [data-testid="stSidebarNavSeparator"] {{ border-color:rgba(255,255,255,.15); }}
-.block-container {{ padding-top:2.2rem; max-width:1280px; }}
+.block-container {{ padding-top:3.6rem; max-width:1280px; }}
 h1, h2, h3 {{ color:{NAVY}; letter-spacing:-.01em; }}
 .cu-topbar {{ display:flex; align-items:center; justify-content:space-between; gap:16px;
   border-bottom:1px solid #E6E2D8; padding:0 0 12px 0; margin-bottom:18px; }}
@@ -134,12 +134,17 @@ def mask_email(email: str) -> str:
 
 
 # --- CHARTS ------------------------------------------------------------------------------------------
-def _base(chart: alt.Chart, height: int) -> alt.Chart:
-    return (chart.properties(height=height)
+def _base(chart: alt.Chart) -> alt.Chart:
+    return (chart
             .configure_view(strokeWidth=0)
             .configure_axis(grid=True, gridColor="#EFECE5", domain=False, tickColor="#E6E2D8",
                             labelColor=MUTED, titleColor=MUTED, labelFontSize=11, titleFontSize=11)
             .configure_legend(labelColor=INK, titleColor=MUTED, orient="top", symbolType="square"))
+
+
+def _show(chart: alt.Chart, height: int) -> None:
+    """Theme and draw a chart. Streamlit treats the spec's height as a hint, so the full height is passed here."""
+    st.altair_chart(_base(chart), width="stretch", height=int(height))
 
 
 def hbar(df: pd.DataFrame, cat: str, val: str, cat_title: str, val_title: str, color: str = SERIES[0],
@@ -147,13 +152,13 @@ def hbar(df: pd.DataFrame, cat: str, val: str, cat_title: str, val_title: str, c
     if df.empty:
         empty_state("No data yet", "This chart fills in as cards are ingested.")
         return
-    h = height or max(120, 26 * len(df))
+    h = height or 70 + 32 * len(df)
     c = alt.Chart(df).mark_bar(cornerRadiusEnd=4, height={"band": 0.62}, color=color).encode(
-        y=alt.Y(f"{cat}:N", sort="-x", title=None),
+        y=alt.Y(f"{cat}:N", sort="-x", title=None, axis=alt.Axis(labelLimit=150)),
         x=alt.X(f"{val}:Q", title=val_title),
         tooltip=[alt.Tooltip(f"{cat}:N", title=cat_title), alt.Tooltip(f"{val}:Q", title=val_title, format=",")],
     )
-    st.altair_chart(_base(c, h), width="stretch")
+    _show(c, h)
 
 
 def area_over_time(df: pd.DataFrame, x: str, y: str, x_title: str, y_title: str) -> None:
@@ -172,7 +177,7 @@ def area_over_time(df: pd.DataFrame, x: str, y: str, x_title: str, y_title: str)
     ).add_params(hover)
     dots = base.mark_circle(size=64, color=SERIES[0]).encode(
         y=f"{y}:Q", opacity=alt.condition(hover, alt.value(1), alt.value(0)))
-    st.altair_chart(_base(alt.layer(area, rule, dots), 240), width="stretch")
+    _show(alt.layer(area, rule, dots), 290)
 
 
 def coverage_bars(df: pd.DataFrame) -> None:
@@ -180,19 +185,22 @@ def coverage_bars(df: pd.DataFrame) -> None:
     if df.empty:
         empty_state("No coverage data yet", "Upload cards and sync the employee directory to see coverage.")
         return
-    d = df.assign(missing=(df["in_directory"] - df["with_card"]).clip(lower=0))
-    long = d.melt(id_vars=["company_name"], value_vars=["with_card", "missing"], var_name="status", value_name="n")
-    long["status"] = long["status"].map({"with_card": "Has a card", "missing": "No card yet"})
-    c = alt.Chart(long).mark_bar(height={"band": 0.62}, stroke="#FFFFFF", strokeWidth=2).encode(
-        y=alt.Y("company_name:N", sort=alt.SortField("n", order="descending"), title=None),
-        x=alt.X("n:Q", stack="zero", title="Employees"),
-        color=alt.Color("status:N", title=None, scale=alt.Scale(domain=["Has a card", "No card yet"],
-                                                                 range=[SERIES[0], TRACK])),
-        order=alt.Order("status:N", sort="ascending"),
-        tooltip=[alt.Tooltip("company_name:N", title="Company"), alt.Tooltip("status:N", title="Status"),
-                 alt.Tooltip("n:Q", title="Employees", format=",")],
-    )
-    st.altair_chart(_base(c, max(140, 28 * d["company_name"].nunique())), width="stretch")
+    d = df.copy()
+    d["in_directory"] = d[["in_directory", "with_card"]].max(axis=1)
+    d["pct"] = (d["with_card"] / d["in_directory"].where(d["in_directory"] > 0)).fillna(0)
+    order = d.sort_values("in_directory", ascending=False)["company_name"].tolist()
+    y = alt.Y("company_name:N", sort=order, title=None, axis=alt.Axis(labelLimit=150))
+    legend = alt.Color("series:N", title=None, scale=alt.Scale(domain=["In directory", "Has a card"],
+                                                                range=[TRACK, SERIES[0]]))
+    tip = [alt.Tooltip("company_name:N", title="Company"), alt.Tooltip("with_card:Q", title="Has a card", format=","),
+           alt.Tooltip("in_directory:Q", title="In directory", format=","),
+           alt.Tooltip("pct:Q", title="Coverage", format=".0%")]
+    base = alt.Chart(d).encode(y=y, tooltip=tip)
+    track = base.transform_calculate(series="'In directory'").mark_bar(
+        cornerRadiusEnd=4, height={"band": 0.62}).encode(x=alt.X("in_directory:Q", title="Employees"), color=legend)
+    fill = base.transform_calculate(series="'Has a card'").mark_bar(
+        cornerRadiusEnd=4, height={"band": 0.62}).encode(x="with_card:Q", color=legend)
+    _show(alt.layer(track, fill), 90 + 36 * len(d))
 
 
 def delivery_bars(df: pd.DataFrame) -> None:
@@ -204,7 +212,7 @@ def delivery_bars(df: pd.DataFrame) -> None:
     long = m.melt(id_vars="month", var_name="status", value_name="n")
     long["status"] = long["status"].map({"delivered": "Delivered", "failed": "Failed"})
     c = alt.Chart(long).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, width={"band": 0.36}).encode(
-        x=alt.X("month:O", title=None),
+        x=alt.X("month:O", title=None, axis=alt.Axis(labelAngle=0)),
         xOffset="status:N",
         y=alt.Y("n:Q", title="E-mails"),
         color=alt.Color("status:N", title=None, scale=alt.Scale(domain=["Delivered", "Failed"],
@@ -212,7 +220,7 @@ def delivery_bars(df: pd.DataFrame) -> None:
         tooltip=[alt.Tooltip("month:O", title="Month"), alt.Tooltip("status:N", title="Status"),
                  alt.Tooltip("n:Q", title="E-mails", format=",")],
     )
-    st.altair_chart(_base(c, 240), width="stretch")
+    _show(c, 300)
 
 
 def column_bars(df: pd.DataFrame, cat: str, val: str, val_title: str, color: str = SERIES[1]) -> None:
@@ -223,4 +231,13 @@ def column_bars(df: pd.DataFrame, cat: str, val: str, val_title: str, color: str
         x=alt.X(f"{cat}:N", sort=None, title=None), y=alt.Y(f"{val}:Q", title=val_title),
         tooltip=[alt.Tooltip(f"{cat}:N", title="Waiting"), alt.Tooltip(f"{val}:Q", title=val_title)],
     )
-    st.altair_chart(_base(c, 220), width="stretch")
+    _show(c, 260)
+
+
+def html_frame(content: str, height: int = 450) -> None:
+    """Render a full HTML e-mail preview (st.iframe on current Streamlit, the old component otherwise)."""
+    if hasattr(st, "iframe"):
+        st.iframe(content, height=height)
+    else:  # Streamlit before st.iframe existed
+        import streamlit.components.v1 as components
+        components.html(content, height=height, scrolling=True)

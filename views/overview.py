@@ -28,15 +28,15 @@ def render():
         return
 
     m = st.columns(5)
-    m[0].metric("Cards stored", f"{k['cards']:,}", delta=_delta(k["cards_this_month"], k["cards_last_month"]),
-                chart_data=analytics.monthly_series(cards), chart_type="bar",
-                help="New cards this month against last month; the bars show the last 6 months.")
+    m[0].metric("Cards stored", f"{k['cards']:,}", delta=f"{k['cards_this_month']:,} new this month",
+                delta_color="off", chart_data=analytics.monthly_series(cards), chart_type="bar",
+                help="The bars show cards added in each of the last 6 months.")
     m[1].metric("Employees covered", f"{k['employees']:,}", help=f"Across {k['companies']} companies")
     m[2].metric("Waiting for review", f"{k['unassigned']:,}", delta=None,
                 help="Cards that print no Employee ID. Assign them in the Review queue.")
-    m[3].metric("E-mails sent this month", f"{k['sent_this_month']:,}",
+    m[3].metric("Sent this month", f"{k['sent_this_month']:,}",
                 delta=_delta(k["sent_this_month"], k["sent_last_month"]))
-    m[4].metric("Failed e-mails this month", f"{k['failed_this_month']:,}", delta_color="inverse",
+    m[4].metric("Failed this month", f"{k['failed_this_month']:,}", delta_color="inverse",
                 help="Re-queue them on the Welcome kit page.")
     if k["pending_storage"]:
         st.warning(f"{k['pending_storage']} card(s) are waiting to upload to cloud storage. They are safe and retried "
