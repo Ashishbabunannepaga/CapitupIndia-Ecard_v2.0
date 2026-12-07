@@ -45,6 +45,23 @@ def make_booklet(path, pages, *, with_art=True):
     doc.close()
 
 
+def make_bajaj_style(path, cards):
+    """One card per page, no Employee ID. cards: list of (proposer, member, card_no)."""
+    doc = fitz.open()
+    for proposer, member, card_no in cards:
+        page = doc.new_page(width=595, height=1021)
+        y = 60
+        rows = [("HEALTH & WELLNESS CARD", ""), ("Proposer Name", proposer), ("Policy Number", "12-8604-0000009999-00"),
+                ("Health Card Number", ": " + card_no), ("Policy No", ": 12-8604-0000009999-00"),
+                ("Member Name", ": " + member), ("Age", ": 30"), ("", "Bajaj General Insurance Limited")]
+        for label, value in rows:
+            page.insert_text((40, y), label, fontsize=8)
+            page.insert_text((160, y), value, fontsize=8)
+            y += 20
+    doc.save(path)
+    doc.close()
+
+
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -153,6 +170,67 @@ class PipelineTests(unittest.TestCase):
         written, _ = ep.build_family_zip(units, zp, merge_families=False, file_name_for=lambda *a: "SIL0002.pdf")
         with zipfile.ZipFile(zp) as z:
             self.assertEqual(sorted(z.namelist()), ["SIL0002.pdf", "SIL0002_2.pdf"])
+
+    def _zip(self, units, merge=True):
+        zp = self.ws.zip_path("out.zip")
+        saved = []
+        written, unmapped = ep.build_family_zip(
+            units, zp, merge_families=merge,
+            file_name_for=lambda eid, md, u, t: f"{eid}.pdf",
+            on_output=lambda eid, b, md, u, t: saved.append(eid))
+        with zipfile.ZipFile(zp) as z:
+            pages = {n: fitz.open(stream=z.read(n), filetype="pdf").page_count for n in z.namelist()}
+        return written, unmapped, pages, saved
+
+    def test_policy_number_label_not_taken_as_value(self):
+        _, pol, *_ = ep.extract_enhanced_ecard_metadata("Policy No : 100083441300\nPolicy Type : Base Policy")
+        self.assertEqual(pol, "100083441300")
+        _, pol, *_ = ep.extract_enhanced_ecard_metadata("Proposer Name X Policy Number 12-8604-0000003830-00")
+        self.assertEqual(pol, "12-8604-0000003830-00")
+
+    def test_card_identity_and_insurer(self):
+        ident = ep.extract_card_identity(
+            "Proposer Name RAVI KUMAR N Policy Number 12-1\nHealth Card Number : 31-8604-0168185104-0001\n"
+            "Member Name : Shilpa N\nBajaj General Insurance Limited")
+        self.assertEqual(ident["card_no"], "31-8604-0168185104-0001")
+        self.assertEqual(ident["proposer"], "RAVI KUMAR N")
+        self.assertEqual(ident["insurer"], "Bajaj General")
+        self.assertEqual(ep.extract_card_identity("ID Card No : GMC-26180130270-20B")["card_no"], "GMC-26180130270-20B")
+
+    def test_cards_without_employee_id_are_never_dropped(self):
+        path = os.path.join(self.tmp, "bajaj.pdf")
+        make_bajaj_style(path, [
+            ("RAVI KUMAR N", "Shilpa N", "31-8604-0168185104-0001"),
+            ("AMIT KUMAR", "Amit Kumar", "31-8604-0168185117-0001"),
+            ("AMIT KUMAR", "Deepu Singh", "31-8604-0168185118-0001"),
+            ("SANTOSH M", "Santosh M", "31-8604-0168185130-0001"),
+            ("RAVI KUMAR N", "Ravi Kumar N", "31-8604-0168185102-0001"),     # same family, later in the file
+            ("AMIT KUMAR", "Amit Kumar", "31-8604-0168185900-0001"),         # same name, a different employee
+        ])
+        with fitz.open(path) as doc:
+            units, _ = ep.scan_document(doc, "bajaj.pdf", self.ws)
+        self.assertEqual(len(units), 6)
+        written, unmapped, pages, saved = self._zip(units)
+        self.assertEqual(sum(pages.values()), 6)
+        self.assertEqual(pages, {"No_Employee_ID/RAVI_KUMAR_N.pdf": 2, "No_Employee_ID/AMIT_KUMAR.pdf": 2,
+                                 "No_Employee_ID/SANTOSH_M.pdf": 1, "No_Employee_ID/AMIT_KUMAR_2.pdf": 1})
+        self.assertEqual(saved, [])          # names are never saved to the DB as Employee IDs
+        self.assertEqual(len(unmapped), 4)
+
+    def test_card_with_no_identifier_still_in_zip(self):
+        path = os.path.join(self.tmp, "blank.pdf")
+        doc = fitz.open(); doc.new_page().insert_text((50, 50), "Some health card with nothing to key on"); doc.save(path); doc.close()
+        with fitz.open(path) as d:
+            units, _ = ep.scan_document(d, "blank.pdf", self.ws)
+        written, unmapped, pages, _ = self._zip(units)
+        self.assertEqual(pages, {"No_Employee_ID/blank_page1.pdf": 1})
+
+    def test_tracker_matches_card_numbers_without_hyphens(self):
+        path = os.path.join(self.tmp, "bajaj.pdf")
+        make_bajaj_style(path, [("RAVI KUMAR N", "Shilpa N", "31-8604-0168185104-0001")])
+        with fitz.open(path) as doc:
+            units, _ = ep.scan_document(doc, "bajaj.pdf", self.ws, tracker_map={"3186040168185104 0001": "EMP77"})
+        self.assertEqual(units[0].emp_id, "EMP77")
 
     def test_stale_workspaces_purged(self):
         old = ep.BatchWorkspace(base_dir=self.tmp)
