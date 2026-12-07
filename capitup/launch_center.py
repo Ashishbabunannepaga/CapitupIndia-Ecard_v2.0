@@ -26,8 +26,8 @@ import pymongo
 import streamlit as st
 import streamlit.components.v1 as components
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-ASSET_DIR = os.path.join(APP_DIR, "launch_assets")
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ASSET_DIR = os.path.join(APP_DIR, "assets", "launch")
 
 # Bundled defaults, used when nothing has been uploaded to the asset vault.
 BUNDLED = {
@@ -508,7 +508,6 @@ def render_launch_center(db, helpers):
     ensure_indexes(db)
     cfg = load_config(db)
 
-    st.markdown("### \U0001f680 Portal Launch & Feedback Center")
     st.caption("Launch the portal to tenant HR teams now and to employees once their emails are in. "
                "Every send is logged; failures can be retried; feedback lands in the Feedback Inbox.")
 

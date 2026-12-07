@@ -15,6 +15,7 @@ is only started for pages that have no digital text.
 from __future__ import annotations
 
 import gc
+import hashlib
 import os
 import re
 import shutil
@@ -277,40 +278,7 @@ def extract_enhanced_ecard_metadata(spatial_text, raw_text=""):
 
 
 # --- INSURER / CARD IDENTITY (for cards that carry no Employee ID, e.g. Bajaj, some ICICI GMC cards) ---
-_INSURERS = [
-    ("ICICI Lombard", ("icici lombard", "icicilombard")),
-    ("Bajaj General", ("bajaj general", "bajaj allianz")),
-    ("Aditya Birla Health", ("aditya birla health", "adityabirla")),
-    ("Star Health", ("star health",)),
-    ("Niva Bupa", ("niva bupa",)),
-    ("Care Health", ("care health",)),
-    ("HDFC ERGO", ("hdfc ergo",)),
-    ("Tata AIG", ("tata aig",)),
-    ("New India Assurance", ("new india assurance",)),
-    ("United India", ("united india",)),
-    ("Oriental Insurance", ("oriental insurance",)),
-    ("National Insurance", ("national insurance",)),
-    ("SBI General", ("sbi general",)),
-    ("Reliance General", ("reliance general",)),
-    ("Future Generali", ("future generali",)),
-    ("ManipalCigna", ("manipalcigna", "manipal cigna")),
-    ("Royal Sundaram", ("royal sundaram",)),
-    ("Go Digit", ("go digit", "godigit")),
-    ("Universal Sompo", ("universal sompo",)),
-    ("IFFCO Tokio", ("iffco tokio",)),
-    ("Chola MS", ("cholamandalam",)),
-    ("Liberty General", ("liberty general",)),
-    ("Kotak General", ("kotak general", "kotak mahindra general")),
-    ("Magma HDI", ("magma",)),
-]
-
-
-def detect_insurer(text: str) -> Optional[str]:
-    low = " ".join((text or "").lower().split())
-    for name, keys in _INSURERS:
-        if any(k in low for k in keys):
-            return name
-    return None
+from .insurers import detect_insurer, detect_tpa  # noqa: E402  (insurer profiles live in insurers.py)
 
 
 _CARD_NO_RE = re.compile(
@@ -366,12 +334,28 @@ def extract_card_identity(text: str) -> Dict[str, Optional[str]]:
         member = _clean_person_name(m.group(1))
         if member:
             break
-    return {"insurer": detect_insurer(text), "card_no": card_no, "proposer": proposer, "member_name": member}
+    return {"insurer": detect_insurer(text), "tpa": detect_tpa(text), "card_no": card_no,
+            "proposer": proposer, "member_name": member}
 
 
 def is_topup_text(text: str) -> bool:
     low = (text or "").lower()
     return any(kw in low for kw in ("topup", "top up", "top-up", "super top"))
+
+
+def confidence_for(eid_source: str, has_card_no: bool, has_name: bool) -> str:
+    """High / Medium / Low, from how the Employee ID was found and what else was read."""
+    if eid_source in ("label", "tracker") and (has_card_no or has_name):
+        return "High"
+    if eid_source in ("label", "tracker", "ocr", "parser"):
+        return "Medium"
+    # No Employee ID: still fine to deliver when the card number and a name were read.
+    return "Medium" if (has_card_no and has_name) else "Low"
+
+
+def text_fingerprint(text: str) -> str:
+    norm = re.sub(r"\s+", " ", (text or "")).strip().upper()
+    return hashlib.sha1(norm.encode("utf-8", "ignore")).hexdigest()[:20] if norm else ""
 
 
 # --- BATCH PIPELINE ---
@@ -391,6 +375,15 @@ class CardUnit:
     proposer: Optional[str] = None     # main insured (family head) on cards without an Employee ID
     member_name: Optional[str] = None
     insurer: Optional[str] = None
+    tpa: Optional[str] = None
+    # How the Employee ID was found: label (printed on the card), tracker, parser (fallback text
+    # parser), ocr, or none. Drives the per-card confidence shown in the batch report.
+    eid_source: str = "none"
+    content_hash: str = ""            # fingerprint of the card's text, to spot duplicates
+
+    @property
+    def confidence(self) -> str:
+        return confidence_for(self.eid_source, bool(self.card_no), bool(self.member_name or self.proposer or self.members))
 
 
 @dataclass
@@ -526,6 +519,7 @@ def scan_document(
             ident = extract_card_identity(f"{spatial_text}\n{raw_text}")
             if ident["card_no"]:
                 card_nos = [ident["card_no"]] + list(card_nos)
+            source = "label" if is_valid_eid(eid) else "none"
 
             if tracker_map:
                 mapped = _tracker_lookup(card_nos)
@@ -533,6 +527,7 @@ def scan_document(
                     mapped = tracker_map[clean_fn]
                 if mapped:
                     eid = mapped
+                    source = "tracker"
 
             # OCR only for scanned slices (no usable digital text). Running it on text pages
             # cost ~4-5 s and ~800 MB per process and never found an ID the text layer lacked.
@@ -548,8 +543,11 @@ def scan_document(
                     ident = extract_card_identity(f"{spatial_text}\n{raw_text}")
                     if ident["card_no"]:
                         card_nos = [ident["card_no"]] + list(card_nos)
-                    if tracker_map:
-                        eid = _tracker_lookup(card_nos) or eid
+                    mapped = _tracker_lookup(card_nos) if tracker_map else None
+                    if mapped:
+                        eid, source = mapped, "tracker"
+                    elif is_valid_eid(eid):
+                        source = "ocr"
 
             text = f"{spatial_text}\n{raw_text}"
             if fallback_parser is not None:
@@ -559,7 +557,12 @@ def scan_document(
                     parsed = None
             else:
                 parsed = None
+            if not eid and is_valid_eid(getattr(parsed, "emp_id", None)):
+                source = "parser"
             eid = eid or getattr(parsed, "emp_id", None) or "UNKNOWN"
+            if not is_valid_eid(eid):
+                source = "none"
+            ident = dict(ident, eid_source=source, hash=text_fingerprint(f"{spatial_text}\n{raw_text}"))
             pol = pol or getattr(parsed, "policy_no", None)
             comp = comp or getattr(parsed, "company_name", None) or default_company
             if not members:
@@ -578,6 +581,7 @@ def scan_document(
             if same_emp or same_family:
                 rect0, eid, pol, comp, _, _, ident0 = slices[0]
                 members = [m for s in slices for m in s[4]]
+                ident0 = dict(ident0, hash=text_fingerprint("|".join(s[6]["hash"] for s in slices)))
                 slices = [(None, eid, pol, comp, members, any(s[5] for s in slices), ident0)]
 
         sliced = len(slices) > 1
@@ -588,7 +592,9 @@ def scan_document(
                                   is_topup=topup, source_name=source_name, page_num=page_index + 1,
                                   sliced=sliced, path=path, card_no=ident["card_no"],
                                   proposer=ident["proposer"], member_name=ident["member_name"],
-                                  insurer=ident["insurer"]))
+                                  insurer=ident["insurer"], tpa=ident.get("tpa"),
+                                  eid_source=ident.get("eid_source", "none"),
+                                  content_hash=ident.get("hash", "")))
     release_pdf_caches()
     return units, ocr_calls
 
@@ -694,11 +700,17 @@ def build_family_zip(
     merge_families: bool,
     file_name_for: Callable[[str, list, CardUnit, bool], str],
     on_output: Optional[Callable[[str, bytes, list, CardUnit, bool], None]] = None,
+    on_unassigned: Optional[Callable[[str, bytes, list, CardUnit, bool, List[CardUnit]], None]] = None,
+    on_written: Optional[Callable[[str, str, bool, List[CardUnit]], None]] = None,
     progress: Optional[Callable[[float], None]] = None,
 ) -> Tuple[int, List[str]]:
     """Group units by employee, merge each family into one PDF and stream it into a ZIP on disk.
 
     Only one family's PDF is in memory at a time. Returns (files_written, unmapped_messages).
+
+    on_output     called for every family file that has an Employee ID (save it by Employee ID)
+    on_unassigned called for every file without one (save it by card number for the Review queue)
+    on_written    called with (zip entry name, label, has_eid, units) for the batch report
     """
     unmapped: List[str] = []
     jobs = assign_output_groups(units, merge_families)
@@ -720,7 +732,9 @@ def build_family_zip(
                 name = file_name_for(eid, metadata, first, topup)
             else:
                 # No Employee ID on the card: still delivered, in its own folder so a name is never
-                # mistaken for an employee code. Not saved to the database (it is keyed by Employee ID).
+                # mistaken for an employee code. Stored separately (by card number) for the Review queue.
+                if on_unassigned is not None:
+                    on_unassigned(eid, pdf_bytes, metadata, first, topup, members_units)
                 stem = re.sub(r"[^A-Za-z0-9\-]+", "_", eid).strip("_") or "card"
                 name = f"{NO_EID_FOLDER}/{stem}{'_TOPUP' if topup else ''}.pdf"
             # Never silently overwrite an entry (e.g. per-card mode, or BASE and TOPUP of one employee)
@@ -732,6 +746,8 @@ def build_family_zip(
                 used_names[name] = 1
             zf.writestr(name, pdf_bytes)
             written += 1
+            if on_written is not None:
+                on_written(name, eid, has_eid, members_units)
             if not has_eid:
                 pages = ", ".join(f"{_source_stem(m.source_name)} p{m.page_num}" for m in members_units[:6])
                 more = f" +{len(members_units) - 6} more" if len(members_units) > 6 else ""
