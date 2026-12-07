@@ -11,6 +11,9 @@ import os
 import warnings
 import difflib  
 import gc  
+import shutil
+import tempfile
+import functools
 import time  
 import ssl
 import certifi
@@ -46,18 +49,12 @@ st.set_page_config(page_title="CapitUp Dual-POV Benefits Portal", page_icon="�
 import pillow_heif
 pillow_heif.register_heif_opener()
 
-# --- STANDALONE RESILIENT METADATA DATACLASS ---
-@dataclass
-class CardMetadata:
-    emp_id: Optional[str] = None
-    name: Optional[str] = None
-    policy_no: Optional[str] = None
-    policy_type: str = "BASE"
-    card_no: Optional[str] = None
-    relationship: str = "SELF"
-    age: Optional[int] = None
-    valid_up_to: Optional[str] = None
-    company_name: Optional[str] = None
+# --- CARD PARSING / SPLITTING PIPELINE (no Streamlit inside, so it can be tested headless) ---
+from ecard_pipeline import (
+    CardMetadata, INVALID_EIDS, BatchWorkspace, scan_document, build_family_zip, merge_unit_files,
+    release_pdf_caches, safe_name, get_spatial_text_from_rect, detect_card_boundaries_adaptive,
+    extract_enhanced_ecard_metadata,
+)
 
 # Safe import from parser_worker if available
 try:
@@ -80,14 +77,6 @@ from launch_center import render_launch_center, render_feedback_widget
 DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbwexxFRlk43f3-SP6fH5VsgSeGpf-cDQXkETNlUT8OJ06AlOGirJ39ivP44HszMMNpAFg/exec"
 ALLOWED_DOMAINS = ["capitupindia.com", "capitup.com"]
 
-# --- GLOBAL BLACKLIST TO PREVENT LABEL CORRUPTION ---
-INVALID_EIDS = {
-    "NAME", "CODE", "ID", "RELATIONSHIP", "DOB", "GENDER", "SELF", 
-    "MEMBERSHIP", "POLICY", "COMPANY", "MPANY", "LTD", "LIMITED", 
-    "PVT", "PRIVATE", "INSURANCE", "HEALTH", "BIRLA", "CAPITAL", 
-    "CARE", "ALLIANZ", "LOMBARD", "UNKNOWN", "NONE", "NAN", "NULL",
-    "CUSTOMER", "SERVICES", "TECHNICAL", "START", "DATE", "END"
-}
 
 # --- GLOBAL UTILITY & HELPERS ---
 def guess_column(columns, keywords, index_fallback=0):
@@ -196,167 +185,6 @@ def robust_guess_column(columns, primary_keywords, fallback_keywords=None):
                 if len(kw_up) > 1 and kw_up in col: return columns[idx]
     return None
 
-# --- SPATIAL WORD-GRID RECONSTRUCTOR ---
-def get_spatial_text_from_rect(page, rect=None):
-    """
-    Extracts text geometrically (top-to-bottom, left-to-right).
-    Merges side-by-side columns into single coherent lines (e.g. 'EMPLOYEE CODE: ABTS2023046').
-    """
-    try:
-        words = page.get_text("words", clip=rect)
-        if not words:
-            return page.get_text("text", clip=rect)
-
-        sorted_words = sorted(words, key=lambda w: (w[1], w[0]))
-        lines = []
-        current_line = []
-        current_y = None
-        Y_TOLERANCE = 4.0
-
-        for w in sorted_words:
-            w_x0, w_y0, text = w[0], w[1], w[4]
-            if current_y is None or abs(w_y0 - current_y) <= Y_TOLERANCE:
-                current_line.append((w_x0, text))
-                if current_y is None: current_y = w_y0
-            else:
-                current_line.sort(key=lambda item: item[0])
-                lines.append(" ".join([item[1] for item in current_line]))
-                current_line = [(w_x0, text)]
-                current_y = w_y0
-
-        if current_line:
-            current_line.sort(key=lambda item: item[0])
-            lines.append(" ".join([item[1] for item in current_line]))
-
-        return "\n".join(lines)
-    except Exception:
-        return page.get_text("text", clip=rect)
-
-# --- ADAPTIVE MULTI-PAGE & MULTI-ROW BOUNDARY DETECTOR ---
-def detect_card_boundaries_adaptive(page):
-    """
-    Auto-detects layout structure:
-    1. Single-Card Page (e.g. Aditya Birla 1-card landscape): Returns full page (NO CUTTING).
-    2. Multi-Card Stacked Page (e.g. 2 or 3 stacked cards on portrait A4): Cuts at clean midpoints.
-    """
-    page_w = page.rect.width
-    page_h = page.rect.height
-
-    words = page.get_text("words")
-    if not words:
-        return [fitz.Rect(0, 0, page_w, page_h)]
-
-    anchor_y = []
-    for w in words:
-        text_up = w[4].upper().strip(":-#")
-        if text_up in ["EMPLOYEE", "EMPLOYEE_CODE", "EMP_ID", "POLICY_NO", "MASTER_POLICY"]:
-            anchor_y.append(w[1])
-
-    if not anchor_y:
-        for w in words:
-            text_up = w[4].upper().strip(":-#")
-            if text_up in ["INSURANCE", "HEALTHCARE", "MEDICLAIM"]:
-                anchor_y.append(w[1])
-
-    clustered_y = []
-    for y in sorted(anchor_y):
-        if not clustered_y or (y - clustered_y[-1]) > 60:
-            clustered_y.append(y)
-
-    # If only 1 card anchor on the page -> Return Full Page!
-    if len(clustered_y) <= 1:
-        return [fitz.Rect(0, 0, page_w, page_h)]
-
-    cuts = [0]
-    for i in range(len(clustered_y) - 1):
-        mid = (clustered_y[i] + clustered_y[i+1]) / 2.0
-        cuts.append(mid)
-    cuts.append(page_h)
-
-    rects = []
-    for i in range(len(cuts) - 1):
-        rects.append(fitz.Rect(0, cuts[i], page_w, cuts[i+1]))
-    return rects
-
-# --- ENHANCED CARD PARSER (STRICT EMP ID EXTRACTION) ---
-def extract_enhanced_ecard_metadata(spatial_text, raw_text=""):
-    """
-    Extracts Employee Code, Policy No, Company Name, and Member details.
-    Guarantees Employee ID is NEVER corrupted by 'Company Name' or Card/UHID tokens.
-    """
-    combined_text = f"{spatial_text}\n{raw_text}"
-    emp_id = None
-    policy_no = None
-    company_name = None
-    members = []
-    card_numbers_found = []
-
-    # 1. STRICT Employee Code / ID extraction
-    emp_patterns = [
-        r"\b(?:EMPLOYEE\s*CODE|EMP\s*CODE)\s*[:\-\#\s]\s*([A-Za-z0-9\/_\-]+)",
-        r"\b(?:EMPLOYEE\s*ID|EMP\s*ID|STAFF\s*ID|EMPLOYEE\s*NO|EMP\s*NO)\s*[:\-\#\s]\s*([A-Za-z0-9\/_\-]+)",
-        r"\b(?:EMPLOYEE\s*NUMBER|EMP\s*NUM|MEMBER\s*CODE)\s*[:\-\#\s]\s*([A-Za-z0-9\/_\-]+)",
-        r"\b(?:CO\s*CODE|HAT\s*CODE|CO\s*ID|HAT\s*ID)\s*[:\-\#\s]\s*([A-Za-z0-9\/_\-]+)"
-    ]
-    for pat in emp_patterns:
-        m = re.search(pat, combined_text, re.IGNORECASE)
-        if m:
-            cand = m.group(1).strip().upper()
-            if cand not in INVALID_EIDS and not cand.startswith("MPANY") and not cand.startswith("OMPANY"):
-                emp_id = cand
-                break
-
-    # Fallback: Standalone Code Search (e.g. ABTS2023046, CON112, or TIPL/EIN/2421)
-    if not emp_id:
-        standalone_m = re.search(r"\b([A-Z]{2,6}\d{4,10})\b", combined_text)
-        if standalone_m and standalone_m.group(1).upper() not in INVALID_EIDS:
-            emp_id = standalone_m.group(1).upper()
-
-    # 2. Policy Number extraction (GHI / Master policy formats)
-    pol_patterns = [
-        r"POLICY\s*NO\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]+)",
-        r"MASTER\s*POLICY\s*NO\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]+)",
-        r"\b(?:GHI|OG|POL)[\w\/\-_]+\b",
-        r"\b\d{1,4}\-\d{1,4}\-\d{1,4}\-\d{4,10}\-\d{1,4}\b"
-    ]
-    for pat in pol_patterns:
-        m = re.search(pat, combined_text, re.IGNORECASE)
-        if m:
-            policy_no = m.group(1).strip().upper() if m.groups() else m.group(0).strip().upper()
-            break
-
-    # 3. Company Name extraction
-    comp_m = re.search(r"Company\s*Name\s*:\s*([^\n\r]+)", combined_text, re.IGNORECASE)
-    if comp_m:
-        company_name = comp_m.group(1).strip().upper()
-    elif "ASA BHANU TECHNICAL SERVICES LIMITED" in combined_text.upper():
-        company_name = "ASA BHANU TECHNICAL SERVICES LIMITED"
-
-    # 4. Member Table Extraction (Name, Membership No, Relationship, DOB)
-    member_row_pattern = r"([A-Za-z\s\.\_]+?)\s+(PT\d+|IL\d+|\d{6,16})\s+(Self|Spouse|Husband|Wife|Son|Daughter|Father|Mother|Child)\s+(\d{2}[\/\-]\d{2}[\/\-]\d{4})"
-    for match in re.finditer(member_row_pattern, combined_text, re.IGNORECASE):
-        m_name, m_uhid, m_rel, m_dob = match.groups()
-        clean_name = m_name.strip(" \t\n\r._")
-        clean_uhid = m_uhid.strip()
-        card_numbers_found.append(clean_uhid)
-        if clean_name and len(clean_name) > 2 and clean_name.upper() not in INVALID_EIDS:
-            members.append(CardMetadata(
-                emp_id=emp_id or "UNKNOWN",
-                name=clean_name,
-                policy_no=policy_no or "UNKNOWN",
-                policy_type="BASE",
-                card_no=clean_uhid,
-                relationship=m_rel.strip().upper(),
-                age=None,
-                valid_up_to=None
-            ))
-
-    # Also extract standalone UHID/Card numbers for mapping assistance
-    uhid_standalone = re.findall(r"\b(IL\d{9,15}|PT\d{7,12}|\d{10,16})\b", combined_text)
-    card_numbers_found.extend(uhid_standalone)
-
-    return emp_id, policy_no, company_name, members, list(set(card_numbers_found))
-
 # --- DATABASE & R2 CREDENTIALS ---
 try:
     MONGO_URI = st.secrets["mongo"]["uri"]
@@ -391,6 +219,77 @@ def load_ocr_engine():
     except Exception as e:
         logging.warning(f"PaddleOCR is unavailable in this environment (missing libGL or dependencies): {e}")
         return None
+
+def make_lazy_ocr_reader():
+    """OCR callback for scan_document. PaddleOCR (~800 MB once it has run) is only loaded the first
+    time a page without any digital text turns up, never for ordinary text PDFs."""
+    state = {"engine": None, "tried": False, "used": 0}
+
+    def read(page, rect):
+        if not state["tried"]:
+            state["tried"] = True
+            state["engine"] = load_ocr_engine()
+        engine = state["engine"]
+        if engine is None:
+            return None
+        pix = page.get_pixmap(clip=rect, dpi=150)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+        if pix.n == 4: img = img[:, :, :3]
+        img = np.ascontiguousarray(img[:, :, ::-1])  # RGB -> BGR for PaddleOCR
+        del pix
+        res = engine.ocr(img, cls=False)
+        state["used"] += 1
+        if res and res[0]:
+            return " \n ".join([line[1][0] for line in res[0]])
+        return None
+
+    read.state = state
+    return read
+
+# --- DISK-BACKED BATCH OUTPUTS ---
+# Batch ZIPs are written to disk and only their path is kept in session_state. The old code kept
+# the whole ZIP (plus several copies of every card) in RAM, which is what exhausted the
+# Streamlit Cloud container on ~200-file batches.
+BATCH_TMP_DIR = os.path.join(tempfile.gettempdir(), "capitup_ecard_batches")
+
+def _read_file_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+def new_batch_workspace():
+    keep = [r.get("root") for k, r in st.session_state.items() if str(k).startswith("batch_result_") and isinstance(r, dict)]
+    BatchWorkspace.purge_stale(BATCH_TMP_DIR, keep=keep)
+    return BatchWorkspace(BATCH_TMP_DIR)
+
+def drop_batch_result(name):
+    res = st.session_state.pop(f"batch_result_{name}", None)
+    if isinstance(res, dict) and res.get("root"):
+        shutil.rmtree(res["root"], ignore_errors=True)
+
+def store_batch_result(name, workspace, zip_path, zip_name, **summary):
+    st.session_state[f"batch_result_{name}"] = dict(root=workspace.root, zip_path=zip_path, zip_name=zip_name, **summary)
+
+def render_batch_download(name, label):
+    """Download button for the last batch ZIP. The file is read only when the button is clicked."""
+    res = st.session_state.get(f"batch_result_{name}")
+    if not res:
+        return None
+    if not os.path.exists(res["zip_path"]):
+        st.warning("The previous batch ZIP has expired. Please process the files again.")
+        st.session_state.pop(f"batch_result_{name}", None)
+        return None
+    size_mb = os.path.getsize(res["zip_path"]) / (1024 * 1024)
+    st.download_button(f"{label} ({size_mb:.1f} MB)", data=functools.partial(_read_file_bytes, res["zip_path"]),
+                       file_name=res["zip_name"], mime="application/zip", type="primary", width="stretch",
+                       on_click="ignore", key=f"dl_batch_{name}")
+    return res
+
+def uploader_key(name):
+    """Uploader keys are rotated after a batch so Streamlit drops the uploaded files from memory."""
+    return f"{name}_{st.session_state.get(f'uploader_nonce_{name}', 0)}"
+
+def reset_uploader(name):
+    st.session_state[f"uploader_nonce_{name}"] = st.session_state.get(f"uploader_nonce_{name}", 0) + 1
 
 @st.cache_resource
 def get_mongo_client():
@@ -1116,7 +1015,7 @@ with tab_universal:
         st.markdown("</div>", unsafe_allow_html=True)
 
     st.markdown("#### 📄 3. Upload E-Card PDF(s)")
-    pdf_files = st.file_uploader("Upload E-Card PDF(s) (Master Booklets or Individual Cards)", type=["pdf"], accept_multiple_files=True, key="v1upload")
+    pdf_files = st.file_uploader("Upload E-Card PDF(s) (Master Booklets or Individual Cards)", type=["pdf"], accept_multiple_files=True, key=uploader_key("v1upload"))
 
     # Output naming selector
     col_opt1, col_opt2 = st.columns([2, 1])
@@ -1139,179 +1038,106 @@ with tab_universal:
     st.markdown("</div>", unsafe_allow_html=True)
 
     if pdf_files and st.button("🚀 Process, Split & Ingest E-Cards", type="primary", width="stretch"):
-        ocr_engine = load_ocr_engine()
-        progress_bar = st.progress(0)
-        extracted_cards = [] 
-        
+        # Memory-bounded batch: each PDF is opened, cut and written to a temp folder on disk one at a
+        # time; only small metadata stays in RAM. Families are then merged one by one straight into a
+        # ZIP file on disk. OCR is only loaded if a page has no digital text at all.
+        drop_batch_result("universal")
+        workspace = new_batch_workspace()
+        ocr_reader = make_lazy_ocr_reader()
+        progress_bar = st.progress(0.0)
+        status_line = st.empty()
+        all_units = []
+        failed_files = []
+        save_errors = []
+        n_files = len(pdf_files)
+
         for idx, pdf_file in enumerate(pdf_files):
-            doc = fitz.open(stream=pdf_file.read(), filetype="pdf")
-            total_pages = len(doc)
-            
-            for page_num in range(total_pages):
-                page = doc[page_num]
-                
-                # ADAPTIVE SLICER: Full page for 1-card landscape, or clean row slices for multi-card pages
-                slice_rects = detect_card_boundaries_adaptive(page) if opt_master else [page.rect]
-                
-                for rect in slice_rects:
-                    spatial_text = get_spatial_text_from_rect(page, rect)
-                    raw_text = page.get_text("text", clip=rect)
-                    
-                    ext_empid, ext_pol, ext_comp, ext_members, card_numbers_found = extract_enhanced_ecard_metadata(spatial_text, raw_text)
-                    
-                    # TRACKER-ASSISTED MAPPING OVERRIDE
-                    if is_tracker_assisted and u_to_e_map:
-                        matched_tracker_eid = None
-                        for cn in card_numbers_found:
-                            clean_cn = str(cn).strip().upper()
-                            if clean_cn in u_to_e_map:
-                                matched_tracker_eid = u_to_e_map[clean_cn]
-                                break
-                        if not matched_tracker_eid:
-                            clean_fn = re.sub(r'(\.PDF|_ECARD|_CARD|_FAMILY).*$', '', pdf_file.name.upper()).strip()
-                            if clean_fn in u_to_e_map:
-                                matched_tracker_eid = u_to_e_map[clean_fn]
-                        if matched_tracker_eid:
-                            ext_empid = matched_tracker_eid
-                    
-                    # OCR Fallback only if digital text is empty
-                    if (not ext_empid or ext_empid in INVALID_EIDS or ext_empid == "UNKNOWN") and ocr_engine:
-                        try:
-                            pix = page.get_pixmap(clip=rect, dpi=150)
-                            img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
-                            if pix.n == 4: img = img[:, :, :3]
-                            img = np.ascontiguousarray(img[:, :, ::-1])  # RGB -> BGR for PaddleOCR
-                            res = ocr_engine.ocr(img, cls=False)
-                            if res and res[0]:
-                                ocr_text = " \n ".join([line[1][0] for line in res[0]])
-                                ext_empid, ext_pol, ext_comp, ext_members, card_numbers_found = extract_enhanced_ecard_metadata(spatial_text, ocr_text)
-                                if is_tracker_assisted and u_to_e_map:
-                                    for cn in card_numbers_found:
-                                        if str(cn).strip().upper() in u_to_e_map:
-                                            ext_empid = u_to_e_map[str(cn).strip().upper()]
-                                            break
-                        except Exception: pass
-                        
-                    parsed_meta = extract_metadata_from_text(f"{spatial_text}\n{raw_text}")
-                    final_eid = ext_empid or parsed_meta.emp_id or "UNKNOWN"
-                    final_pol = ext_pol or parsed_meta.policy_no or "UNKNOWN"
-                    final_comp = ext_comp or getattr(parsed_meta, 'company_name', None) or target_company or "GENERAL_CORP"
-                    final_members = ext_members if ext_members else [parsed_meta]
-                    
-                    # Create card page slice
-                    temp_doc = fitz.open()
-                    temp_doc.insert_pdf(doc, from_page=page_num, to_page=page_num)
-                    if rect != page.rect:
-                        temp_doc[-1].set_cropbox(rect)
-                    card_bytes = temp_doc.tobytes(garbage=4, deflate=True)
-                    temp_doc.close()
-                    
-                    extracted_cards.append({
-                        "emp_id": final_eid,
-                        "policy_no": final_pol,
-                        "company_name": final_comp,
-                        "metadata": final_members,
-                        "bytes": card_bytes,
-                        "raw_text": f"{spatial_text}\n{raw_text}",
-                        "page_num": page_num + 1,
-                        "original_name": f"Page_{page_num + 1}_{final_eid}.pdf"
-                    })
-                    
-            doc.close()
-            progress_bar.progress((idx + 1) / len(pdf_files))
+            status_line.caption(f"Reading file {idx + 1} of {n_files}: {pdf_file.name}")
+            try:
+                with fitz.open(stream=pdf_file.getvalue(), filetype="pdf") as doc:
+                    units, _ = scan_document(
+                        doc, pdf_file.name, workspace,
+                        slice_pages=opt_master,
+                        merge_families=opt_merge,
+                        tracker_map=u_to_e_map if is_tracker_assisted else None,
+                        ocr_text_for=ocr_reader,
+                        fallback_parser=extract_metadata_from_text,
+                    )
+                all_units.extend(units)
+            except Exception as e:
+                logging.exception("Could not process %s", pdf_file.name)
+                failed_files.append(f"{pdf_file.name}: {e}")
+            progress_bar.progress(0.6 * (idx + 1) / n_files)
 
-        zip_buffer = BytesIO()
-        processed_count = 0
-        unmapped_warnings = []
-        
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
+        def _family_file_name(eid, metadata, first, topup):
+            safe_eid = safe_name(eid)
+            primary_name = getattr(metadata[0], "name", None) if metadata else None
+            clean_name = re.sub(r'[^A-Za-z0-9]', '_', primary_name or "").strip('_')
+            if "Pure Employee ID" in zip_naming_format:
+                return f"{safe_eid}.pdf"
+            if "Employee ID + Insured Name" in zip_naming_format and clean_name:
+                return f"{safe_eid}_{clean_name}.pdf"
             if opt_merge:
-                # Group multi-page cards sharing the same Employee Code
-                family_groups = {}
-                for card in extracted_cards:
-                    eid = card["emp_id"]
-                    if eid in INVALID_EIDS or eid == "UNKNOWN" or not eid:
-                        unmapped_warnings.append(f"Page {card['page_num']}: Could not extract Employee Code")
-                        continue
-                    if eid not in family_groups: 
-                        family_groups[eid] = {
-                            "bytes": [], 
-                            "metadata": [], 
-                            "raw_text": "", 
-                            "policy": card["policy_no"], 
-                            "comp": card["company_name"]
-                        }
-                    family_groups[eid]["bytes"].append(card["bytes"])
-                    family_groups[eid]["metadata"].extend(card["metadata"])
-                    family_groups[eid]["raw_text"] += " " + card["raw_text"]
-                
-                for eid, group in family_groups.items():
-                    merged_pdf = fitz.open()
-                    for b in group["bytes"]:
-                        tdoc = fitz.open(stream=b, filetype="pdf")
-                        merged_pdf.insert_pdf(tdoc)
-                        tdoc.close()
-                    merged_bytes = merged_pdf.tobytes(garbage=4, deflate=True)
-                    merged_pdf.close()
-                    
-                    card_type = "TOPUP" if any(kw in group["raw_text"].lower() for kw in ["topup", "top up", "super top"]) else "BASE"
-                    p_no = target_policy_override.strip().upper() if target_policy_override else (group["policy"] or "UNKNOWN_POLICY")
-                    comp_name = target_company.strip().upper() if target_company else (group["comp"] or "GENERAL_CORP")
-                    
-                    save_card_to_db(eid, merged_bytes, st.session_state.username, group["metadata"], p_no, card_type, comp_name)
-                    
-                    safe_eid = re.sub(r'[\\/*?:"<>|]', '_', eid)
-                    primary_name = group["metadata"][0].name if (group["metadata"] and group["metadata"][0].name) else ""
-                    safe_name = re.sub(r'[^A-Za-z0-9]', '_', primary_name).strip('_')
-                    
-                    # Construct filename using chosen format
-                    if "Pure Employee ID" in zip_naming_format:
-                        save_name = f"{safe_eid}.pdf"
-                    elif "Employee ID + Insured Name" in zip_naming_format and safe_name:
-                        save_name = f"{safe_eid}_{safe_name}.pdf"
-                    else:
-                        save_name = f"{safe_eid}_Family_ECard.pdf" if opt_rename else f"Family_{safe_eid}.pdf"
-                        
-                    zip_file.writestr(save_name, merged_bytes)
-                    processed_count += 1
-            else:
-                for idx_c, card in enumerate(extracted_cards):
-                    eid = card["emp_id"]
-                    if eid in INVALID_EIDS or eid == "UNKNOWN" or not eid:
-                        unmapped_warnings.append(f"Page {card['page_num']}: Could not extract Employee Code")
-                        continue
-                        
-                    card_type = "TOPUP" if any(kw in card["raw_text"].lower() for kw in ["topup", "top up", "super top"]) else "BASE"
-                    p_no = target_policy_override.strip().upper() if target_policy_override else (card["policy_no"] or "UNKNOWN_POLICY")
-                    comp_name = target_company.strip().upper() if target_company else (card["company_name"] or "GENERAL_CORP")
-                    
-                    save_card_to_db(eid, card["bytes"], st.session_state.username, card["metadata"], p_no, card_type, comp_name)
-                    
-                    safe_eid = re.sub(r'[\\/*?:"<>|]', '_', eid)
-                    primary_name = card["metadata"][0].name if card["metadata"] else ""
-                    safe_name = re.sub(r'[^A-Za-z0-9]', '_', primary_name).strip('_')
-                    
-                    if "Pure Employee ID" in zip_naming_format:
-                        save_name = f"{safe_eid}.pdf"
-                    elif "Employee ID + Insured Name" in zip_naming_format and safe_name:
-                        save_name = f"{safe_eid}_{safe_name}.pdf"
-                    else:
-                        save_name = f"{safe_eid}_ECard.pdf" if opt_rename else card["original_name"]
-                        
-                    zip_file.writestr(save_name, card["bytes"])
-                    processed_count += 1
+                return f"{safe_eid}_Family_ECard.pdf" if opt_rename else f"Family_{safe_eid}.pdf"
+            return f"{safe_eid}_ECard.pdf" if opt_rename else f"Page_{first.page_num}_{safe_eid}.pdf"
 
-        st.session_state.zip_data = zip_buffer.getvalue()
-        gc.collect(); progress_bar.progress(1.0)
+        def _save_family(eid, pdf_bytes, metadata, first, topup):
+            card_type = "TOPUP" if topup else "BASE"
+            p_no = target_policy_override.strip().upper() if target_policy_override else (first.policy_no or "UNKNOWN_POLICY")
+            comp_name = target_company.strip().upper() if target_company else (first.company_name or "GENERAL_CORP")
+            try:
+                save_card_to_db(eid, pdf_bytes, st.session_state.username, metadata, p_no, card_type, comp_name)
+            except Exception as e:
+                logging.exception("Could not save card %s", eid)
+                save_errors.append(f"{eid}: {e}")
+
+        status_line.caption(f"Merging and saving {len(all_units)} cards…")
+        zip_name = f"{clean_comp_preview}_ECards.zip"
+        zip_path = workspace.zip_path(zip_name)
+        processed_count, unmapped_warnings = build_family_zip(
+            all_units, zip_path,
+            merge_families=opt_merge,
+            file_name_for=_family_file_name,
+            on_output=_save_family,
+            progress=lambda f: progress_bar.progress(0.6 + 0.4 * f),
+        )
+        workspace.drop_cards()
+        release_pdf_caches()
+        progress_bar.progress(1.0)
+        status_line.empty()
         st.cache_data.clear()
-        
-        st.success(f"✅ Ingestion Complete! Processed **{len(extracted_cards)}** page cards into **{processed_count}** family files named by Employee ID for **{clean_comp_preview}**.")
-        if unmapped_warnings:
-            with st.expander(f"⚠️ View Unmapped Cards ({len(unmapped_warnings)} items)"):
-                for w in unmapped_warnings: st.write(w)
-                
-        if st.session_state.get('zip_data'):
-            st.download_button("📥 Download Final Output ZIP", data=st.session_state.zip_data, file_name=f"{clean_comp_preview}_ECards.zip", mime="application/zip", type="primary", width="stretch")
+
+        store_batch_result(
+            "universal", workspace, zip_path, zip_name,
+            cards=len(all_units), files=processed_count, company=clean_comp_preview,
+            unmapped=unmapped_warnings, failed=failed_files, save_errors=save_errors,
+            ocr_pages=ocr_reader.state["used"],
+            ocr_missing=ocr_reader.state["tried"] and ocr_reader.state["engine"] is None,
+        )
+        del all_units
+        # Drop the uploaded PDFs from server memory now that they are processed.
+        reset_uploader("v1upload")
+        # Rerun so the uploader is redrawn under its new key and the old upload buffers are released now.
+        st.rerun()
+
+    u_res = st.session_state.get("batch_result_universal")
+    if u_res:
+        st.success(f"✅ Ingestion Complete! Processed **{u_res['cards']}** page cards into **{u_res['files']}** family files named by Employee ID for **{u_res['company']}**.")
+        if u_res.get("ocr_pages"):
+            st.caption(f"🔎 OCR was used on {u_res['ocr_pages']} scanned page(s) without digital text.")
+        if u_res.get("ocr_missing"):
+            st.warning("Some pages had no digital text and OCR is not available on this server, so those pages could not be read.")
+        if u_res.get("unmapped"):
+            with st.expander(f"⚠️ View Unmapped Cards ({len(u_res['unmapped'])} items)"):
+                for w in u_res["unmapped"]: st.write(w)
+        if u_res.get("failed"):
+            with st.expander(f"❌ Files that could not be read ({len(u_res['failed'])})"):
+                for w in u_res["failed"]: st.write(w)
+        if u_res.get("save_errors"):
+            with st.expander(f"❌ Cards that could not be saved to the database ({len(u_res['save_errors'])})"):
+                for w in u_res["save_errors"]: st.write(w)
+        render_batch_download("universal", "📥 Download Final Output ZIP")
+        st.caption("The uploaded PDFs are cleared after processing to free server memory.")
 
 # --- TAB 2: MODULAR INGESTION ---
 with tab_modular:
@@ -1373,14 +1199,22 @@ with tab_bulk:
         clean_ids = list(set([i.strip().upper() for i in b_input.replace(',', ' ').split() if i.strip()]))
         found = get_bulk_cards_from_db(clean_ids, policy_no=b_pol)
         if found:
-            zbuf = BytesIO()
-            with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
-                for c in found: 
+            drop_batch_result("bulk")
+            workspace = new_batch_workspace()
+            zip_path = workspace.zip_path("Bulk_ECards.zip")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for c in found:
                     safe_eid = re.sub(r'[\\/*?:"<>|]', '_', c['emp_id'])
                     zf.writestr(f"{c['policy_no']}_{safe_eid}_{c['card_type']}.pdf", bytes(c['pdf_data']))
-            st.download_button("📥 Download Batch ZIP", data=zbuf.getvalue(), file_name="Bulk_ECards.zip", mime="application/zip", type="primary", width="stretch")
-            st.success(f"Packaged {len(found)} cards.")
-        else: st.error("No matching cards found.")
+            store_batch_result("bulk", workspace, zip_path, "Bulk_ECards.zip", count=len(found))
+            del found
+        else:
+            drop_batch_result("bulk")
+            st.error("No matching cards found.")
+    bulk_res = st.session_state.get("batch_result_bulk")
+    if bulk_res:
+        st.success(f"Packaged {bulk_res['count']} cards.")
+        render_batch_download("bulk", "📥 Download Batch ZIP")
 
 # --- TAB 4: DIRECTORY ---
 with tab_directory:
@@ -1674,7 +1508,7 @@ with tab_family:
             key="fam_naming_fmt"
         )
         
-        f_pdfs = st.file_uploader("2. Upload Individual E-Card PDFs to Merge", type=["pdf"], accept_multiple_files=True, key="fam_pdfs")
+        f_pdfs = st.file_uploader("2. Upload Individual E-Card PDFs to Merge", type=["pdf"], accept_multiple_files=True, key=uploader_key("fam_pdfs"))
         
         if f_pdfs and st.button("🧬 Consolidate Families (ZIP only)", type="primary", width="stretch"):
             df_clean = df_f.dropna(subset=[ucol, ecol])
@@ -1687,51 +1521,68 @@ with tab_family:
                 if raw_u:
                     u_to_e[raw_u] = raw_e
 
+            # Only file indexes are grouped here (the old code copied every upload's bytes into
+            # the groups and built the ZIP in RAM). The ZIP is written family by family to disk.
+            drop_batch_result("family")
+            workspace = new_batch_workspace()
             fgroups = {}
             unmatched = []
-            progress_bar = st.progress(0)
-            
+            progress_bar = st.progress(0.0)
+
             for idx_p, pdf in enumerate(f_pdfs):
                 cname = re.sub(r'(\.PDF|_ECARD|_CARD|_FAMILY).*$', '', pdf.name.upper()).strip()
                 meid = u_to_e.get(cname) or next((u_to_e[k] for k in u_to_e if k in cname or cname in k), None)
                 if meid:
-                    if meid not in fgroups: fgroups[meid] = []
-                    fgroups[meid].append((pdf.name, pdf.getvalue()))
+                    fgroups.setdefault(meid, []).append(idx_p)
                 else:
-                    unmatched.append((pdf.name, pdf.getvalue()))
-                progress_bar.progress((idx_p + 1) / len(f_pdfs))
-                    
-            zbuf = BytesIO()
-            with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
-                for eid, bytes_list in fgroups.items():
+                    unmatched.append(idx_p)
+                progress_bar.progress(0.2 * (idx_p + 1) / len(f_pdfs))
+
+            zip_name = "Family_ECards.zip"
+            zip_path = workspace.zip_path(zip_name)
+            used_names = set()
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for n_done, (eid, file_idxs) in enumerate(fgroups.items(), start=1):
                     mpdf = fitz.open()
-                    for (pname, pbytes) in bytes_list:
-                        td = fitz.open(stream=pbytes, filetype="pdf")
-                        mpdf.insert_pdf(td)
-                        td.close()
+                    for i_f in file_idxs:
+                        with fitz.open(stream=f_pdfs[i_f].getvalue(), filetype="pdf") as td:
+                            mpdf.insert_pdf(td)
                         
                     if "Underscores" in naming_format:
-                        safe_eid = re.sub(r'[\\/*?:"<>|]', '_', eid)
+                        safe_eid = re.sub(r'[\/*?:"<>|]', '_', eid)
                         final_save_path = f"{safe_eid}_Family_ECard.pdf"
                     elif "Hyphens" in naming_format:
-                        safe_eid = re.sub(r'[\\/*?:"<>|]', '-', eid)
+                        safe_eid = re.sub(r'[\/*?:"<>|]', '-', eid)
                         final_save_path = f"{safe_eid}_Family_ECard.pdf"
                     else:
                         final_save_path = f"{eid}_Family_ECard.pdf"
-                        
+                    used_names.add(final_save_path)
+
                     zf.writestr(final_save_path, mpdf.tobytes(garbage=4, deflate=True))
                     mpdf.close()
+                    if n_done % 25 == 0:
+                        release_pdf_caches()
+                    progress_bar.progress(0.2 + 0.8 * n_done / max(len(fgroups), 1))
                     
-                for uname, ubytes in unmatched:
-                    zf.writestr(f"Unmatched_Cards/{uname}", ubytes)
-                    
+                for i_f in unmatched:
+                    zf.writestr(f"Unmatched_Cards/{f_pdfs[i_f].name}", f_pdfs[i_f].getvalue())
+            release_pdf_caches()
+            progress_bar.progress(1.0)
+
+            store_batch_result("family", workspace, zip_path, zip_name,
+                               uploaded=len(f_pdfs), families=len(fgroups), unmatched=len(unmatched))
+            reset_uploader("fam_pdfs")
+            st.rerun()
+
+        fam_res = st.session_state.get("batch_result_family")
+        if fam_res:
             st.divider()
             m1, m2, m3 = st.columns(3)
-            m1.metric("Total Cards Uploaded", len(f_pdfs))
-            m1.metric("Families Consolidated", len(fgroups))
-            m3.metric("Unmatched Cards", len(unmatched))
+            m1.metric("Total Cards Uploaded", fam_res["uploaded"])
+            m2.metric("Families Consolidated", fam_res["families"])
+            m3.metric("Unmatched Cards", fam_res["unmatched"])
             
-            st.download_button("📥 Download Family Packets (.zip)", data=zbuf.getvalue(), file_name="Family_ECards.zip", mime="application/zip", type="primary", width="stretch")
+            render_batch_download("family", "📥 Download Family Packets (.zip)")
 
 # --- TAB 9: GAP FINDER ---
 with tab_gap:
