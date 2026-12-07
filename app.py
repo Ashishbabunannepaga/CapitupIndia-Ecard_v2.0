@@ -50,6 +50,13 @@ import pillow_heif
 pillow_heif.register_heif_opener()
 
 # --- CARD PARSING / SPLITTING PIPELINE (no Streamlit inside, so it can be tested headless) ---
+import importlib
+import ecard_pipeline as _ecard_pipeline
+# After a redeploy, Streamlit re-runs app.py but can keep the previous ecard_pipeline module in memory,
+# so app.py would call new code paths on old objects (AttributeError: 'CardUnit' has no 'insurer').
+# Reload it when it is older than this app.py expects.
+if not hasattr(_ecard_pipeline, "assign_output_groups"):
+    _ecard_pipeline = importlib.reload(_ecard_pipeline)
 from ecard_pipeline import (
     CardMetadata, INVALID_EIDS, BatchWorkspace, scan_document, build_family_zip, merge_unit_files,
     release_pdf_caches, safe_name, get_spatial_text_from_rect, detect_card_boundaries_adaptive,
@@ -1093,7 +1100,7 @@ with tab_universal:
 
         insurer_counts = {}
         for u in all_units:
-            key = u.insurer or "Not recognised"
+            key = getattr(u, "insurer", None) or "Not recognised"
             insurer_counts[key] = insurer_counts.get(key, 0) + 1
         status_line.caption(f"Merging and saving {len(all_units)} cards…")
         zip_name = f"{clean_comp_preview}_ECards.zip"
