@@ -1,0 +1,15 @@
+# CapitUp theme and free-tier friendly server settings. Secrets stay in the Streamlit Cloud dashboard.
+[theme]
+base = "light"
+primaryColor = "#C29B38"
+backgroundColor = "#FAF8F3"
+secondaryBackgroundColor = "#F1EEE6"
+textColor = "#1F2933"
+font = "sans serif"
+baseRadius = "medium"
+
+[server]
+maxUploadSize = 200
+
+[browser]
+gatherUsageStats = false

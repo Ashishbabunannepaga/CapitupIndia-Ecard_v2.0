@@ -11,7 +11,7 @@ import zipfile
 import fitz
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import ecard_pipeline as ep  # noqa: E402
+from capitup.pipeline import splitter as ep  # noqa: E402
 
 CARD_H = 216  # ICICI-style: three cards stacked on an A4 page, artwork image on the left and right
 
