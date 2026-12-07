@@ -1091,6 +1091,10 @@ with tab_universal:
                 logging.exception("Could not save card %s", eid)
                 save_errors.append(f"{eid}: {e}")
 
+        insurer_counts = {}
+        for u in all_units:
+            key = u.insurer or "Not recognised"
+            insurer_counts[key] = insurer_counts.get(key, 0) + 1
         status_line.caption(f"Merging and saving {len(all_units)} cards…")
         zip_name = f"{clean_comp_preview}_ECards.zip"
         zip_path = workspace.zip_path(zip_name)
@@ -1111,6 +1115,7 @@ with tab_universal:
             "universal", workspace, zip_path, zip_name,
             cards=len(all_units), files=processed_count, company=clean_comp_preview,
             unmapped=unmapped_warnings, failed=failed_files, save_errors=save_errors,
+            insurers=insurer_counts,
             ocr_pages=ocr_reader.state["used"],
             ocr_missing=ocr_reader.state["tried"] and ocr_reader.state["engine"] is None,
         )
@@ -1122,13 +1127,20 @@ with tab_universal:
 
     u_res = st.session_state.get("batch_result_universal")
     if u_res:
-        st.success(f"✅ Ingestion Complete! Processed **{u_res['cards']}** page cards into **{u_res['files']}** family files named by Employee ID for **{u_res['company']}**.")
+        n_no_eid = len(u_res.get("unmapped") or [])
+        st.success(f"✅ Ingestion Complete! Processed **{u_res['cards']}** page cards into **{u_res['files']}** family files for **{u_res['company']}**"
+                   + (f" ({u_res['files'] - n_no_eid} named by Employee ID, {n_no_eid} in the No_Employee_ID folder)." if n_no_eid else ", named by Employee ID."))
+        if u_res.get("insurers"):
+            st.caption("Insurers detected: " + ", ".join(f"{k} ({v})" for k, v in sorted(u_res["insurers"].items(), key=lambda kv: -kv[1])))
         if u_res.get("ocr_pages"):
             st.caption(f"🔎 OCR was used on {u_res['ocr_pages']} scanned page(s) without digital text.")
         if u_res.get("ocr_missing"):
             st.warning("Some pages had no digital text and OCR is not available on this server, so those pages could not be read.")
         if u_res.get("unmapped"):
-            with st.expander(f"⚠️ View Unmapped Cards ({len(u_res['unmapped'])} items)"):
+            with st.expander(f"⚠️ Cards without an Employee ID ({len(u_res['unmapped'])} files)"):
+                st.caption("These cards (e.g. Bajaj, or ICICI GMC cards) print no Employee ID. They are in the ZIP's "
+                           "No_Employee_ID folder, grouped by family head or named by card number, and are not saved to "
+                           "the database. Upload a tracker sheet (Card No → Employee ID) above to file them by Employee ID.")
                 for w in u_res["unmapped"]: st.write(w)
         if u_res.get("failed"):
             with st.expander(f"❌ Files that could not be read ({len(u_res['failed'])})"):

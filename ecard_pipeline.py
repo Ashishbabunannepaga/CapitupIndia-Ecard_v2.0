@@ -232,8 +232,8 @@ def extract_enhanced_ecard_metadata(spatial_text, raw_text=""):
 
     # 2. Policy Number extraction (GHI / Master policy formats)
     pol_patterns = [
-        r"POLICY\s*NO\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]+)",
-        r"MASTER\s*POLICY\s*NO\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]+)",
+        r"\bPOLICY\s*(?:NO|NUMBER)\b\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]*\d[A-Za-z0-9\/\-_]*)",
+        r"MASTER\s*POLICY\s*NO\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]*\d[A-Za-z0-9\/\-_]*)",
         r"\b(?:GHI|OG|POL)[\w\/\-_]+\b",
         r"\b\d{1,4}\-\d{1,4}\-\d{1,4}\-\d{4,10}\-\d{1,4}\b",
     ]
@@ -276,6 +276,99 @@ def extract_enhanced_ecard_metadata(spatial_text, raw_text=""):
     return emp_id, policy_no, company_name, members, list(set(card_numbers_found))
 
 
+# --- INSURER / CARD IDENTITY (for cards that carry no Employee ID, e.g. Bajaj, some ICICI GMC cards) ---
+_INSURERS = [
+    ("ICICI Lombard", ("icici lombard", "icicilombard")),
+    ("Bajaj General", ("bajaj general", "bajaj allianz")),
+    ("Aditya Birla Health", ("aditya birla health", "adityabirla")),
+    ("Star Health", ("star health",)),
+    ("Niva Bupa", ("niva bupa",)),
+    ("Care Health", ("care health",)),
+    ("HDFC ERGO", ("hdfc ergo",)),
+    ("Tata AIG", ("tata aig",)),
+    ("New India Assurance", ("new india assurance",)),
+    ("United India", ("united india",)),
+    ("Oriental Insurance", ("oriental insurance",)),
+    ("National Insurance", ("national insurance",)),
+    ("SBI General", ("sbi general",)),
+    ("Reliance General", ("reliance general",)),
+    ("Future Generali", ("future generali",)),
+    ("ManipalCigna", ("manipalcigna", "manipal cigna")),
+    ("Royal Sundaram", ("royal sundaram",)),
+    ("Go Digit", ("go digit", "godigit")),
+    ("Universal Sompo", ("universal sompo",)),
+    ("IFFCO Tokio", ("iffco tokio",)),
+    ("Chola MS", ("cholamandalam",)),
+    ("Liberty General", ("liberty general",)),
+    ("Kotak General", ("kotak general", "kotak mahindra general")),
+    ("Magma HDI", ("magma",)),
+]
+
+
+def detect_insurer(text: str) -> Optional[str]:
+    low = " ".join((text or "").lower().split())
+    for name, keys in _INSURERS:
+        if any(k in low for k in keys):
+            return name
+    return None
+
+
+_CARD_NO_RE = re.compile(
+    r"\b(?:HEALTH\s*CARD\s*(?:NUMBER|NO)|E?-?\s*CARD\s*(?:NUMBER|NO)|ID\s*CARD\s*(?:NUMBER|NO)|UHID(?:\s*NO)?|"
+    r"MEMBERSHIP\s*(?:NUMBER|NO)|MEMBER\s*(?:ID|CODE|NO)|TPA\s*ID)\b\.?\s*[:\-#]?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9\-/]{4,})",
+    re.I,
+)
+# The employee / main insured whose family the card belongs to, on cards without an Employee ID.
+_PROPOSER_RE = re.compile(
+    r"\b(?:PROPOSER|PRIMARY\s*(?:INSURED|MEMBER)|MAIN\s*MEMBER|EMPLOYEE)\s*NAME\b\s*[:\-]?\s*([^\n\r]+)",
+    re.I,
+)
+_NAME_STOP_RE = re.compile(
+    r"\s+(?:POLICY|CARD|HEALTH|AGE|GENDER|SEX|DOB|DATE|VALID|MEMBER|EMP|EMPLOYEE|RELATION|UHID|ID|NO\b|NUMBER|SUM|CORPORATE|COMPANY)\b.*$",
+    re.I,
+)
+_MEMBER_NAME_RE = re.compile(r"\b(?:MEMBER|INSURED|PATIENT|BENEFICIARY)?\s*NAME\b\s*:\s*([^\n\r]+)", re.I)
+
+
+def norm_card_no(value) -> str:
+    """Card numbers are written with or without hyphens / spaces; compare them without."""
+    return re.sub(r"[\s\-/]", "", str(value or "")).upper()
+
+
+def _clean_person_name(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    name = _NAME_STOP_RE.sub("", raw.strip())
+    name = re.sub(r"[^A-Za-z .']", " ", name)
+    name = " ".join(name.split()).strip(" .")
+    if len(name) < 3 or len(name) > 60 or name.upper() in INVALID_EIDS:
+        return None
+    return name.upper()
+
+
+def extract_card_identity(text: str) -> Dict[str, Optional[str]]:
+    """Everything (besides the Employee ID) that identifies whose card this is."""
+    text = text or ""
+    card_no = None
+    for m in _CARD_NO_RE.finditer(text):
+        cand = m.group(1).strip("-/").upper()
+        if any(ch.isdigit() for ch in cand) and sum(ch.isdigit() for ch in cand) >= 5:
+            card_no = cand
+            break
+    proposer = None
+    for m in _PROPOSER_RE.finditer(text):
+        proposer = _clean_person_name(m.group(1))
+        if proposer:
+            break
+    member = None
+    for m in _MEMBER_NAME_RE.finditer(text):
+        member = _clean_person_name(m.group(1))
+        if member:
+            break
+    return {"insurer": detect_insurer(text), "card_no": card_no, "proposer": proposer, "member_name": member}
+
+
 def is_topup_text(text: str) -> bool:
     low = (text or "").lower()
     return any(kw in low for kw in ("topup", "top up", "top-up", "super top"))
@@ -294,6 +387,10 @@ class CardUnit:
     page_num: int          # 1-based
     sliced: bool
     path: str = ""         # temp PDF on disk
+    card_no: Optional[str] = None      # labelled card / UHID / membership number
+    proposer: Optional[str] = None     # main insured (family head) on cards without an Employee ID
+    member_name: Optional[str] = None
+    insurer: Optional[str] = None
 
 
 @dataclass
@@ -403,6 +500,18 @@ def scan_document(
     units: List[CardUnit] = []
     ocr_calls = 0
     tracker_map = tracker_map or {}
+    # Tracker card numbers may be written with or without hyphens; match on both forms.
+    tracker_norm = {norm_card_no(k): v for k, v in tracker_map.items()}
+
+    def _tracker_lookup(card_nos):
+        for cn in card_nos:
+            key = str(cn).strip().upper()
+            if key in tracker_map:
+                return tracker_map[key]
+            if norm_card_no(key) in tracker_norm:
+                return tracker_norm[norm_card_no(key)]
+        return None
+
     clean_fn = re.sub(r'(\.PDF|_ECARD|_CARD|_FAMILY).*$', '', source_name.upper()).strip()
 
     for page_index in range(len(doc)):
@@ -414,10 +523,12 @@ def scan_document(
             spatial_text = get_spatial_text_from_rect(page, rect)
             raw_text = page.get_text("text", clip=rect)
             eid, pol, comp, members, card_nos = extract_enhanced_ecard_metadata(spatial_text, raw_text)
+            ident = extract_card_identity(f"{spatial_text}\n{raw_text}")
+            if ident["card_no"]:
+                card_nos = [ident["card_no"]] + list(card_nos)
 
             if tracker_map:
-                mapped = next((tracker_map[str(cn).strip().upper()] for cn in card_nos
-                               if str(cn).strip().upper() in tracker_map), None)
+                mapped = _tracker_lookup(card_nos)
                 if not mapped and clean_fn in tracker_map:
                     mapped = tracker_map[clean_fn]
                 if mapped:
@@ -434,9 +545,11 @@ def scan_document(
                 if ocr_text:
                     raw_text = f"{raw_text}\n{ocr_text}"
                     eid, pol, comp, members, card_nos = extract_enhanced_ecard_metadata(spatial_text, ocr_text)
+                    ident = extract_card_identity(f"{spatial_text}\n{raw_text}")
+                    if ident["card_no"]:
+                        card_nos = [ident["card_no"]] + list(card_nos)
                     if tracker_map:
-                        eid = next((tracker_map[str(cn).strip().upper()] for cn in card_nos
-                                    if str(cn).strip().upper() in tracker_map), eid)
+                        eid = _tracker_lookup(card_nos) or eid
 
             text = f"{spatial_text}\n{raw_text}"
             if fallback_parser is not None:
@@ -451,22 +564,31 @@ def scan_document(
             comp = comp or getattr(parsed, "company_name", None) or default_company
             if not members:
                 members = [parsed] if parsed is not None else []
-            slices.append((rect, eid, pol, comp, members, is_topup_text(text)))
+            slices.append((rect, eid, pol, comp, members, is_topup_text(text), ident))
 
         # When merging into family files, a page whose cards all belong to one employee stays
         # a single full page (same look as before). Pages that mix employees are always cut.
-        if merge_families and len(slices) > 1 and len({s[1] for s in slices}) == 1:
-            rect0, eid, pol, comp, _, _ = slices[0]
-            members = [m for s in slices for m in s[4]]
-            slices = [(None, eid, pol, comp, members, any(s[5] for s in slices))]
+        # Cards without any Employee ID only count as "one employee" when they share a proposer.
+        if merge_families and len(slices) > 1:
+            eids = {s[1] for s in slices}
+            proposers = {s[6]["proposer"] for s in slices}
+            same_emp = len(eids) == 1 and is_valid_eid(next(iter(eids)))
+            same_family = (not any(is_valid_eid(e) for e in eids) and len(proposers) == 1
+                           and next(iter(proposers)) is not None)
+            if same_emp or same_family:
+                rect0, eid, pol, comp, _, _, ident0 = slices[0]
+                members = [m for s in slices for m in s[4]]
+                slices = [(None, eid, pol, comp, members, any(s[5] for s in slices), ident0)]
 
         sliced = len(slices) > 1
-        for rect, eid, pol, comp, members, topup in slices:
+        for rect, eid, pol, comp, members, topup, ident in slices:
             path = workspace.next_card_path()
             _write_card_pdf(doc, page_index, rect if sliced else None, path)
             units.append(CardUnit(emp_id=eid, policy_no=pol, company_name=comp, members=members,
                                   is_topup=topup, source_name=source_name, page_num=page_index + 1,
-                                  sliced=sliced, path=path))
+                                  sliced=sliced, path=path, card_no=ident["card_no"],
+                                  proposer=ident["proposer"], member_name=ident["member_name"],
+                                  insurer=ident["insurer"]))
     release_pdf_caches()
     return units, ocr_calls
 
@@ -495,6 +617,76 @@ def merge_unit_files(paths: List[str]) -> bytes:
         merged.close()
 
 
+NO_EID_FOLDER = "No_Employee_ID"
+_FAMILY_CARD_GAP = 10  # family members' card numbers are issued together (e.g. ...185117, 118, 119)
+
+
+def _card_core(card_no: Optional[str]) -> Optional[Tuple[Tuple[str, ...], int]]:
+    """Split a card number into (the other digit groups, the longest digit group as int)."""
+    groups = re.findall(r"\d+", card_no or "")
+    if not groups:
+        return None
+    i = max(range(len(groups)), key=lambda k: len(groups[k]))
+    if len(groups[i]) < 5:
+        return None
+    rest = tuple(g for k, g in enumerate(groups) if k != i and k < i)  # prefix groups only
+    return rest, int(groups[i])
+
+
+def _source_stem(name: str) -> str:
+    return re.sub(r"\.pdf$", "", os.path.basename(name or "file"), flags=re.I)
+
+
+def assign_output_groups(units: List[CardUnit], merge_families: bool) -> List[Tuple[str, bool, List[CardUnit]]]:
+    """Decide which output file every card goes to. No card is ever left out.
+
+    Returns [(label, has_employee_id, units)] in first-seen order.
+    - Cards with an Employee ID (read, or mapped from the tracker) are grouped by it, as before.
+    - Cards without one (e.g. Bajaj, ICICI GMC cards) are grouped by family head (proposer), but
+      only within one file and one policy, and only with cards that are on the next page or whose
+      card numbers were issued together. Two different employees who share a name therefore stay
+      in separate files.
+    - Anything else gets a file of its own, named by its card number, or by file + page.
+    """
+    out: List[Tuple[str, bool, List[CardUnit]]] = []
+    by_eid: Dict[str, int] = {}
+    # (source, policy, proposer) -> list of indexes into out
+    fam_clusters: Dict[Tuple[str, str, str], List[int]] = {}
+
+    for u in units:
+        if is_valid_eid(u.emp_id):
+            if merge_families and u.emp_id in by_eid:
+                out[by_eid[u.emp_id]][2].append(u)
+            else:
+                by_eid[u.emp_id] = len(out)
+                out.append((u.emp_id, True, [u]))
+            continue
+
+        if merge_families and u.proposer:
+            key = (u.source_name, (u.policy_no or "").upper(), u.proposer)
+            core = _card_core(u.card_no)
+            target = None
+            for idx in fam_clusters.get(key, []):
+                members = out[idx][2]
+                if any(m.page_num + 1 >= u.page_num >= m.page_num for m in members):
+                    target = idx
+                    break
+                if core and any((c := _card_core(m.card_no)) and c[0] == core[0]
+                                and abs(c[1] - core[1]) <= _FAMILY_CARD_GAP for m in members):
+                    target = idx
+                    break
+            if target is not None:
+                out[target][2].append(u)
+            else:
+                fam_clusters.setdefault(key, []).append(len(out))
+                out.append((u.proposer, False, [u]))
+            continue
+
+        label = u.card_no or f"{_source_stem(u.source_name)}_page{u.page_num}"
+        out.append((label, False, [u]))
+    return out
+
+
 def build_family_zip(
     units: List[CardUnit],
     zip_path: str,
@@ -509,22 +701,11 @@ def build_family_zip(
     Only one family's PDF is in memory at a time. Returns (files_written, unmapped_messages).
     """
     unmapped: List[str] = []
-    groups: Dict[str, List[CardUnit]] = {}
-    singles: List[CardUnit] = []
-    for u in units:
-        if not is_valid_eid(u.emp_id):
-            unmapped.append(f"{u.source_name} page {u.page_num}: could not extract Employee Code")
-            continue
-        if merge_families:
-            groups.setdefault(u.emp_id, []).append(u)
-        else:
-            singles.append(u)
-
-    jobs: List[Tuple[str, List[CardUnit]]] = list(groups.items()) if merge_families else [(u.emp_id, [u]) for u in singles]
+    jobs = assign_output_groups(units, merge_families)
     written = 0
     used_names: Dict[str, int] = {}
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-        for i, (eid, members_units) in enumerate(jobs):
+        for i, (eid, has_eid, members_units) in enumerate(jobs):
             if len(members_units) == 1:
                 with open(members_units[0].path, "rb") as fh:
                     pdf_bytes = fh.read()
@@ -533,9 +714,15 @@ def build_family_zip(
             metadata = [m for u in members_units for m in (u.members or [])]
             topup = any(u.is_topup for u in members_units)
             first = members_units[0]
-            if on_output is not None:
-                on_output(eid, pdf_bytes, metadata, first, topup)
-            name = file_name_for(eid, metadata, first, topup)
+            if has_eid:
+                if on_output is not None:
+                    on_output(eid, pdf_bytes, metadata, first, topup)
+                name = file_name_for(eid, metadata, first, topup)
+            else:
+                # No Employee ID on the card: still delivered, in its own folder so a name is never
+                # mistaken for an employee code. Not saved to the database (it is keyed by Employee ID).
+                stem = re.sub(r"[^A-Za-z0-9\-]+", "_", eid).strip("_") or "card"
+                name = f"{NO_EID_FOLDER}/{stem}{'_TOPUP' if topup else ''}.pdf"
             # Never silently overwrite an entry (e.g. per-card mode, or BASE and TOPUP of one employee)
             if name in used_names:
                 used_names[name] += 1
@@ -545,6 +732,10 @@ def build_family_zip(
                 used_names[name] = 1
             zf.writestr(name, pdf_bytes)
             written += 1
+            if not has_eid:
+                pages = ", ".join(f"{_source_stem(m.source_name)} p{m.page_num}" for m in members_units[:6])
+                more = f" +{len(members_units) - 6} more" if len(members_units) > 6 else ""
+                unmapped.append(f"{name}: {len(members_units)} card(s) without an Employee ID ({pages}{more})")
             del pdf_bytes
             if i % 25 == 24:
                 release_pdf_caches()
