@@ -274,8 +274,8 @@ def _render_card(pdf_bytes, file_name, key):
 def _show_employee_cards(ctx, emp_id, cards):
     """cards: [(card_type, policy_label, key)]"""
     safe = re.sub(_ILLEGAL, "_", emp_id)
-    for ctype, pol, key in cards:
-        with st.expander(f"{emp_id} · {ctype} card · policy {pol}", expanded=len(cards) == 1,
+    for i, (ctype, pol, key) in enumerate(cards):
+        with st.expander(f"{emp_id} · {ctype} card · policy {pol}", expanded=i == 0,
                          icon=":material/badge:"):
             try:
                 pdf = _fetch_pdf(ctx["s3"], ctx["bucket"], ctx["db"], key)
@@ -415,7 +415,7 @@ def _quick(ctx):
     if not hits:
         st.warning("Nothing found. Check the spelling, try part of the name, or browse by company and policy.")
         return
-    st.caption(f"{len(hits)} match(es).")
+    st.caption(f"{len(hits)} match{'es' if len(hits) != 1 else ''}. Tick rows to open their e-cards.")
     df = pd.DataFrame([{k: h[k] for k in ("Employee ID", "Name", "Company", "Policy", "Card types")} for h in hits])
     event = st.dataframe(df, hide_index=True, width="stretch", on_select="rerun", selection_mode="multi-row",
                          key=f"fe_quick_table_{term.strip().upper()}_{scope}")
