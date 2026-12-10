@@ -73,6 +73,7 @@ except Exception:
         )
 
 from launch_center import render_launch_center, render_feedback_widget
+from ecard_search import render_find_ecards
 
 DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbwexxFRlk43f3-SP6fH5VsgSeGpf-cDQXkETNlUT8OJ06AlOGirJ39ivP44HszMMNpAFg/exec"
 ALLOWED_DOMAINS = ["capitupindia.com", "capitup.com"]
@@ -928,12 +929,12 @@ if persona_mode == "👤 User (Employee) Self-Service":
 # ==============================================================================
 st.title("🏢 Corporate HR Administration & Ingestion Hub")
 
-tab_universal, tab_modular, tab_bulk, tab_directory, tab_search, tab_email, tab_launch, tab_family, tab_gap = st.tabs([
+tab_universal, tab_search, tab_modular, tab_bulk, tab_directory, tab_email, tab_launch, tab_family, tab_gap = st.tabs([
     "📤 Universal Processing & Familyfication", 
+    "🔍 Find E-Cards", 
     "📥 Ingest E-Cards", 
     "📥 Bulk Retrieval", 
     "📊 Global Directory", 
-    "🔍 Search Individual", 
     "✉️ E-Card Welcome Kit", 
     "🚀 Portal Launch & Feedback",
     "🧬 Standalone Familyfication",
@@ -1238,25 +1239,13 @@ with tab_directory:
         if st_term: df_all = df_all[df_all['name'].str.contains(st_term, case=False, na=False) | df_all['emp_id'].str.contains(st_term, case=False, na=False)]
         st.dataframe(df_all, hide_index=True, width="stretch")
 
-# --- TAB 5: SEARCH INDIVIDUAL ---
+# --- TAB 2 (shown second): FIND E-CARDS (company -> policy -> employees, or quick find) ---
 with tab_search:
-    col_s1, col_s2 = st.columns([3, 1])
-    s_id = col_s1.text_input("Enter Employee ID:", placeholder="e.g. 771461, CON112, ABTS2023046, or TIPL/EIN/2421")
-    s_pol = st.text_input("Policy Number (Optional):")
-    if col_s2.button("🔍 Search", width="stretch") and s_id:
-        cards = get_cards_from_db(s_id, policy_no=s_pol)
-        members = get_members_from_db(s_id)
-        if cards:
-            st.success(f"Found {len(cards)} card(s).")
-            if members: st.dataframe(pd.DataFrame(members).drop(columns=['_id', 'id', 'emp_id'], errors='ignore'), hide_index=True, width="stretch")
-            for c in cards:
-                pdf_b = bytes(c["pdf_data"])
-                safe_s_id = re.sub(r'[\\/*?:"<>|]', '_', s_id)
-                st.download_button(f"📥 Download {c['card_type']} ({c['policy_no']})", data=pdf_b, file_name=f"{safe_s_id}_{c['card_type']}.pdf", mime="application/pdf")
-                pdoc = fitz.open(stream=pdf_b, filetype="pdf")
-                for pnum in range(len(pdoc)): st.image(pdoc[pnum].get_pixmap(dpi=150).tobytes("png"), width="stretch")
-                pdoc.close()
-        else: st.error("No card found.")
+    render_find_ecards(
+        db=get_db(), s3=s3_client if R2_ENABLED else None, bucket=R2_CONFIG["bucket_name"] if R2_ENABLED else None,
+        new_batch_workspace=new_batch_workspace, store_batch_result=store_batch_result,
+        drop_batch_result=drop_batch_result, render_batch_download=render_batch_download,
+    )
 
 # --- TAB 6: EMAIL DISTRIBUTION (WELCOME KIT & OVERRIDES) ---
 with tab_email:
