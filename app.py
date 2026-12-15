@@ -642,7 +642,7 @@ WELCOME_KIT_TEMPLATE = """<div style="font-family: 'Segoe UI', Arial, sans-serif
   <!-- FOOTER -->
   <div style="background-color: #F4F6F8; padding: 24px; text-align: center; border-top: 1px solid #e5e7eb;">
     <p style="margin: 0; font-size: 12px; color: #0B1E30; font-weight: bold;">Thank you for being part of the CapitUp Family</p>
-    <p style="margin: 4px 0 0 0; font-size: 10px; color: #888;">CapitUp India Pvt. Ltd. | 4th Floor, HUDA Techno Enclave, HITEC City, Hyderabad-500081</p>
+    <p style="margin: 4px 0 0 0; font-size: 10px; color: #888;">CapitUp India Insurance Brokers Pvt. Ltd. | 4th Floor, HUDA Techno Enclave, HITEC City, Hyderabad-500081</p>
     <p style="margin: 6px 0 0 0; font-size: 9px; color: #999;">Insurance is underwritten by IndusInd General Insurance Company Limited (formerly Reliance General Insurance Company Limited), IRDAI Reg. No. 103. Cover is subject to the terms, conditions and exclusions of your group policy.</p>
   </div>
 </div>"""
