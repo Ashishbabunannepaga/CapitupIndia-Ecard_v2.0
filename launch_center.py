@@ -166,7 +166,7 @@ _HEAD = """<table role="presentation" width="100%" cellpadding="0" cellspacing="
 
 _FOOT = """  <tr><td style="background:#1c2430;padding:26px 28px;text-align:center;">
     <p style="margin:0;color:#ecc976;font-size:15px;font-weight:800;letter-spacing:2px;">CAPITUP INDIA &middot; WE BACK YOU UP</p>
-    <p style="margin:8px 0 0 0;color:#C9D3DD;font-size:12px;line-height:1.6;">CapitUp India Pvt. Ltd. &nbsp;|&nbsp; HITEC City, Hyderabad<br/>
+    <p style="margin:8px 0 0 0;color:#C9D3DD;font-size:12px;line-height:1.6;">CapitUp India Insurance Brokers Pvt. Ltd. &nbsp;|&nbsp; HITEC City, Hyderabad<br/>
     Questions? Write to <a href="mailto:{{support_email}}" style="color:#1aab93;text-decoration:none;">{{support_email}}</a> or simply reply to this email.</p>
     <p style="margin:10px 0 0 0;color:#7C8B99;font-size:10px;">You are receiving this because your organisation's group health policy is serviced by CapitUp India.</p>
   </td></tr>
