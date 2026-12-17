@@ -46,6 +46,9 @@ warnings.filterwarnings("ignore")
 # --- STREAMLIT UI CONFIGURATION ---
 st.set_page_config(page_title="CapitUp Dual-POV Benefits Portal", page_icon="🪪", layout="wide")
 
+from motion import inject_motion_css
+inject_motion_css()  # one <style> block: tab/page transitions, menus, toggle, e-card turn
+
 import pillow_heif
 pillow_heif.register_heif_opener()
 
@@ -873,8 +876,10 @@ if persona_mode == "👤 User (Employee) Self-Service":
                         with col_d2:
                             with st.expander(f"👁️ View {c_type} Card Preview", expanded=(c_idx==0)):
                                 pdoc = fitz.open(stream=pdf_b, filetype="pdf")
-                                for pnum in range(len(pdoc)):
-                                    st.image(pdoc[pnum].get_pixmap(dpi=150).tobytes("png"), width="stretch")
+                                # keyed container = stable CSS hook for the e-card turn in motion.css
+                                with st.container(key=f"cu_ecard_preview_{c_idx}"):
+                                    for pnum in range(len(pdoc)):
+                                        st.image(pdoc[pnum].get_pixmap(dpi=150).tobytes("png"), width="stretch")
                                 pdoc.close()
                 else:
                     st.warning("E-Card PDF is being generated. Please check back shortly.")

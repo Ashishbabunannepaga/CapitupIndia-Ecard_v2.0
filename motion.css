@@ -1,0 +1,192 @@
+/* ==========================================================================
+   CapitUp motion layer (CSS only; Streamlit strips script tags).
+   NOTE: never write a less-than sign in this file. Streamlit's HTML
+   sanitiser drops a style block whose text contains one, so the
+   @property syntax below is written with the CSS escape \3c instead.
+   Injected once per run by motion.inject_motion_css(). Visual only: no
+   behaviour, copy or data changes. Hooks are Streamlit's stable data-testid
+   attributes, ARIA roles and st.container(key=...) classes, never the hashed
+   st-emotion-cache-* classes.
+   Everything animates transform / translate / scale / opacity / clip-path.
+   ========================================================================== */
+
+/* ---------- Tokens ---------- */
+:root {
+  --cu-dur-instant: 90ms;
+  --cu-dur-menu: 150ms;      /* dropdowns, popovers: must feel immediate */
+  --cu-dur-toggle: 260ms;    /* switch knob slide + squash */
+  --cu-dur-route: 220ms;     /* tab panel / view change */
+  --cu-dur-card: 720ms;      /* e-card preview turn (member-facing only) */
+  --cu-route-shift: 10px;    /* how far a new view rises */
+  --cu-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --cu-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --cu-spring: cubic-bezier(0.2, 0.9, 0.3, 1.04); /* fallback, replaced below */
+  /* CapitUp ink (from the dhAIrya e-mail templates), used only for the card shadow */
+  --cu-ink-rgb: 28, 36, 48;
+}
+@supports (animation-timing-function: linear(0, 1)) {
+  :root {
+    /* Low-overshoot spring (about 2%), settles without a visible bounce. */
+    --cu-spring: linear(0, 0.06 4%, 0.24 10%, 0.5 19%, 0.76 30%, 0.92 41%,
+                        1.012 54%, 1.02 62%, 1.008 76%, 1);
+  }
+}
+
+/* The element that carries this stylesheet takes no room in the layout. */
+[data-testid="stElementContainer"]:has(style#cu-motion) {
+  display: none;
+}
+
+/* ---------- Keyframes ---------- */
+@keyframes cu-view-in {
+  from { opacity: 0; translate: 0 var(--cu-route-shift); }
+  60%  { opacity: 1; }
+  to   { opacity: 1; translate: 0 0; }
+}
+@keyframes cu-fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+/* The clip keeps 24px of slack on the three free sides so the menu's own
+   shadow is never cut off mid-unroll and does not pop in at the end. */
+@keyframes cu-unroll-down {          /* menu opening below its trigger */
+  from { clip-path: inset(0 -24px 100% -24px);  opacity: 0.6; translate: 0 -4px; }
+  to   { clip-path: inset(0 -24px -24px -24px); opacity: 1;   translate: 0 0; }
+}
+@keyframes cu-unroll-up {            /* menu opening above its trigger */
+  from { clip-path: inset(100% -24px 0 -24px);  opacity: 0.6; translate: 0 4px; }
+  to   { clip-path: inset(-24px -24px 0 -24px); opacity: 1;   translate: 0 0; }
+}
+@keyframes cu-unfold {               /* expander body, unfolding from its header */
+  from { opacity: 0; translate: 0 -6px; }
+  to   { opacity: 1; translate: 0 0; }
+}
+@keyframes cu-card-turn {            /* the member's e-card turning to face them */
+  from { opacity: 0; transform: rotateY(-28deg) rotateX(8deg) translateZ(-60px); }
+  25%  { opacity: 1; }
+  to   { opacity: 1; transform: none; }
+}
+
+/* ---------- 1. View change: tab panels (st.tabs is this app's navigation) ----------
+   Inactive panels are display:none, so the animation restarts each time a
+   panel is shown. Fill mode "backwards" only: nothing is left transformed
+   after the 220 ms, so fixed/sticky children are unaffected. Input is never
+   blocked (no pointer-events changes). */
+[data-testid="stTabPanel"] {
+  animation: cu-view-in var(--cu-dur-route) var(--cu-ease-out) backwards;
+}
+/* Tabs inside tabs (the Launch Center sub-tabs) rise less, so a parent
+   switch does not stack two full shifts on the inner content. */
+[data-testid="stTabPanel"] [data-testid="stTabPanel"] {
+  --cu-route-shift: 4px;
+}
+/* Keep the existing tab underline, moved on the same clock and curve. */
+[data-testid="stTab"] .react-aria-SelectionIndicator {
+  transition: translate var(--cu-dur-route) var(--cu-ease-out),
+              background-color var(--cu-dur-route) linear;
+}
+
+/* ---------- 2. Calm page entrance (opacity only, once per page load) ---------- */
+[data-testid="stMainBlockContainer"] {
+  animation: cu-fade-in 260ms ease-out backwards;
+}
+
+/* ---------- 3. Toggle squash (st.toggle renders input[role=switch]) ----------
+   A registered number --cu-knob-t runs from 0 to 1 (or back) on the same curve as
+   the slide; the knob widens by up to 45% while it travels and is round again
+   at both ends. No animation runs on first paint, only on a state change. */
+@property --cu-knob-t {
+  syntax: "\3c number>";  /* the number type, escaped */
+  inherits: false;
+  initial-value: 0;
+}
+[data-testid="stCheckbox"]:has(input[role="switch"]) label > span + div > div {
+  --cu-knob-t: 0;
+  --cu-knob-stretch: calc(4 * var(--cu-knob-t) * (1 - var(--cu-knob-t)));
+  scale: calc(1 + 0.45 * var(--cu-knob-stretch)) calc(1 - 0.12 * var(--cu-knob-stretch));
+  transition: transform var(--cu-dur-toggle) var(--cu-ease-out),
+              --cu-knob-t var(--cu-dur-toggle) var(--cu-ease-out);
+}
+[data-testid="stCheckbox"]:has(input[role="switch"]:checked) label > span + div > div {
+  --cu-knob-t: 1;
+}
+
+/* ---------- 4. Origin-aware menus ----------
+   Selectbox / multiselect lists open from the edge that touches their field
+   (react-aria sets data-placement="bottom" or "top"). clip-path + opacity
+   only: these elements are positioned with an inline transform, so scale
+   would move them.
+   st.popover panels flip above or below their button with no placement
+   attribute to read, so they get a plain short fade rather than a guess
+   that would grow from the wrong edge. */
+[data-testid="stSelectboxVirtualDropdown"][data-placement="bottom"],
+[data-testid="stMultiSelectDropdown"][data-placement="bottom"] {
+  animation: cu-unroll-down var(--cu-dur-menu) var(--cu-ease-out) backwards;
+}
+[data-testid="stPopoverBody"] {
+  animation: cu-fade-in var(--cu-dur-menu) var(--cu-ease-out) backwards;
+}
+[data-testid="stSelectboxVirtualDropdown"][data-placement="top"],
+[data-testid="stMultiSelectDropdown"][data-placement="top"] {
+  animation: cu-unroll-up var(--cu-dur-menu) var(--cu-ease-out) backwards;
+}
+
+/* ---------- 5. Expander body unfolds from its header ----------
+   Streamlit already animates the height; this only lets the content settle
+   in from the header instead of appearing all at once. */
+[data-testid="stExpander"] details[open] > [data-testid="stExpanderDetails"] {
+  animation: cu-unfold var(--cu-dur-route) var(--cu-ease-out) backwards;
+}
+
+/* ---------- 6. E-card preview turn (Employee wallet only) ----------
+   Scoped to st.container(key="cu_ecard_preview_N"); the HR "Find E-Cards"
+   screen is an ops list and stays flat. One turn when the preview appears;
+   a small lean on hover for fine pointers only. */
+[class*="st-key-cu_ecard_preview"] [data-testid="stImage"] {
+  perspective: 1100px;
+}
+[class*="st-key-cu_ecard_preview"] [data-testid="stImage"] img {
+  transform-origin: 50% 55%;
+  backface-visibility: hidden;
+  border-radius: 6px;
+  box-shadow: 0 1px 2px rgba(var(--cu-ink-rgb), 0.10),
+              0 10px 24px -12px rgba(var(--cu-ink-rgb), 0.30);
+  animation: cu-card-turn var(--cu-dur-card) var(--cu-spring) backwards;
+}
+@media (hover: hover) and (pointer: fine) {
+  [class*="st-key-cu_ecard_preview"] [data-testid="stImage"] img {
+    transition: transform 420ms var(--cu-spring), box-shadow 420ms var(--cu-ease-out);
+  }
+  [class*="st-key-cu_ecard_preview"] [data-testid="stImage"] img:hover {
+    transform: rotateY(-5deg) rotateX(3deg) translateZ(10px);
+    box-shadow: 0 2px 4px rgba(var(--cu-ink-rgb), 0.10),
+                0 18px 32px -14px rgba(var(--cu-ink-rgb), 0.38);
+  }
+}
+
+/* ---------- Reduced motion: instant, or a plain short fade ---------- */
+@media (prefers-reduced-motion: reduce) {
+  [data-testid="stTabPanel"],
+  [data-testid="stMainBlockContainer"],
+  [data-testid="stExpander"] details[open] > [data-testid="stExpanderDetails"] {
+    animation: cu-fade-in 120ms linear backwards;
+  }
+  [data-testid="stSelectboxVirtualDropdown"],
+  [data-testid="stMultiSelectDropdown"],
+  [data-testid="stPopoverBody"] {
+    animation: none;
+  }
+  [data-testid="stTab"] .react-aria-SelectionIndicator {
+    transition: none;
+  }
+  [data-testid="stCheckbox"]:has(input[role="switch"]) label > span + div > div {
+    scale: none;
+    transition: none;
+  }
+  [class*="st-key-cu_ecard_preview"] [data-testid="stImage"] img,
+  [class*="st-key-cu_ecard_preview"] [data-testid="stImage"] img:hover {
+    animation: cu-fade-in 120ms linear backwards;
+    transition: none;
+    transform: none;
+  }
+}
