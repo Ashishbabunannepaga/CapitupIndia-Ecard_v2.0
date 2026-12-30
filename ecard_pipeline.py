@@ -14,6 +14,7 @@ is only started for pages that have no digital text.
 
 from __future__ import annotations
 
+import difflib
 import gc
 import os
 import re
@@ -59,25 +60,51 @@ def is_valid_eid(eid: Optional[str]) -> bool:
 
 
 # --- SPATIAL WORD-GRID RECONSTRUCTOR ---
-def _words_to_lines(words, y_tolerance: float = 4.0) -> List[Tuple[float, str]]:
-    """Group PyMuPDF words into (y, text) lines, top-to-bottom, left-to-right."""
-    lines: List[Tuple[float, str]] = []
-    current: List[Tuple[float, str]] = []
+# Some insurer PDFs (e.g. the ICICI Lombard e-card format seen from Dec 2026) draw every value
+# letter by letter, so PyMuPDF returns "F e m a l e". Single characters closer together than this
+# share of the text height are joined back into one word (real word gaps are ~0.5 x height).
+_LETTER_GAP_RATIO = 0.3
+
+
+def _group_line_words(words, y_tolerance: float = 4.0) -> List[Tuple[float, list]]:
+    """Group PyMuPDF words into lines: [(y, [word, ...] sorted left to right)], top to bottom."""
+    lines: List[Tuple[float, list]] = []
+    current: list = []
     current_y = None
     for w in sorted(words, key=lambda w: (w[1], w[0])):
         if current_y is None or abs(w[1] - current_y) <= y_tolerance:
-            current.append((w[0], w[4]))
+            current.append(w)
             if current_y is None:
                 current_y = w[1]
         else:
-            current.sort(key=lambda item: item[0])
-            lines.append((current_y, " ".join(t for _, t in current)))
-            current = [(w[0], w[4])]
+            lines.append((current_y, sorted(current, key=lambda item: item[0])))
+            current = [w]
             current_y = w[1]
     if current:
-        current.sort(key=lambda item: item[0])
-        lines.append((current_y, " ".join(t for _, t in current)))
+        lines.append((current_y, sorted(current, key=lambda item: item[0])))
     return lines
+
+
+def _join_letter_spaced(line_words) -> List[Tuple[float, float, str]]:
+    """Merge letter-spaced single characters into words. Returns [(x0, x1, text)]."""
+    out: List[List] = []
+    prev_single = False
+    for w in line_words:
+        x0, y0, x1, y1, text = w[0], w[1], w[2], w[3], w[4]
+        single = len(text) == 1
+        if out and single and prev_single and (x0 - out[-1][1]) < _LETTER_GAP_RATIO * max(y1 - y0, 1.0):
+            out[-1][1] = x1
+            out[-1][2] += text
+        else:
+            out.append([x0, x1, text])
+        prev_single = single
+    return [(a, b, t) for a, b, t in out]
+
+
+def _words_to_lines(words, y_tolerance: float = 4.0) -> List[Tuple[float, str]]:
+    """Group PyMuPDF words into (y, text) lines, top-to-bottom, left-to-right."""
+    return [(y, " ".join(t for _, _, t in _join_letter_spaced(ws)))
+            for y, ws in _group_line_words(words, y_tolerance)]
 
 
 def get_spatial_text_from_rect(page, rect=None) -> str:
@@ -92,6 +119,179 @@ def get_spatial_text_from_rect(page, rect=None) -> str:
         return "\n".join(text for _, text in _words_to_lines(words))
     except Exception:
         return page.get_text("text", clip=rect)
+
+
+# --- LABEL-ABOVE-VALUE LAYOUT (ICICI Lombard e-card format, Dec 2026) ---
+# Here labels sit in a header row with the values on the row below, in columns:
+#   Employee ID      Date of Birth   Gender
+#   3412             09/Jul/1985     Female
+# so "label: value" regexes never see the Employee ID. Columns are matched by x position.
+_STACKED_LABELS = {
+    "companyname": "company_name", "corporatename": "company_name",
+    "insuredname": "name", "membername": "name", "nameofinsured": "name",
+    "policynumber": "policy_no", "policyno": "policy_no", "masterpolicynumber": "policy_no",
+    "startdate": "start_date", "enddate": "end_date", "validupto": "end_date", "validto": "end_date",
+    "employeeid": "emp_id", "employeecode": "emp_id", "employeeno": "emp_id", "employeenumber": "emp_id",
+    "empid": "emp_id", "empcode": "emp_id", "empno": "emp_id",
+    "dateofbirth": "dob", "dob": "dob", "gender": "gender", "age": "age",
+    "relationship": "relationship", "relation": "relationship", "policytype": "policy_type",
+    "memberiduhid": "card_no", "memberid": "card_no", "uhid": "card_no", "uhidno": "card_no",
+    "cardno": "card_no", "cardnumber": "card_no", "healthcardno": "card_no",
+}
+_CELL_GAP = 12.0        # words further apart than this on one line are different columns
+_VALUE_ROW_GAP = 16.0   # the value row starts at most this far below its label row
+
+
+def _line_cells(line_words) -> List[Tuple[float, str]]:
+    """Split one line into column cells [(x0, text)]."""
+    cells: List[List] = []
+    for x0, x1, text in _join_letter_spaced(line_words):
+        if cells and x0 - cells[-1][1] <= _CELL_GAP:
+            cells[-1][1] = x1
+            cells[-1][2] += " " + text
+        else:
+            cells.append([x0, x1, text])
+    return [(c[0], c[2]) for c in cells]
+
+
+_LABEL_KEYS = sorted(_STACKED_LABELS, key=len, reverse=True)
+
+
+def _label_key(text: str) -> Optional[str]:
+    """Map a printed label to a field, tolerating punctuation, spacing and small spelling changes
+    (e.g. "Emp. ID.", "EMPLOYEE  CODE :", "Member ID/ UHID", "Relation ship")."""
+    if any(ch.isdigit() for ch in (text or "")):
+        return None  # labels carry no digits; "EMPLOYEE CODE : AB12345" is a label plus a value
+    norm = re.sub(r"[^a-z]", "", (text or "").lower())
+    if not norm or len(norm) > 24:
+        return None
+    if norm in _STACKED_LABELS:
+        return _STACKED_LABELS[norm]
+    if len(norm) >= 7:
+        close = difflib.get_close_matches(norm, _LABEL_KEYS, n=1, cutoff=0.88)
+        if close:
+            return _STACKED_LABELS[close[0]]
+    return None
+
+
+def _split_inline(cell: str) -> Optional[Tuple[str, str]]:
+    """'Emp. ID. : 1234' -> ('emp_id', '1234'); the label may be up to 5 words long."""
+    parts = cell.split()
+    for n in range(min(5, len(parts) - 1), 0, -1):
+        key = _label_key(" ".join(parts[:n]))
+        if key:
+            value = " ".join(parts[n:]).lstrip(":-#. ").strip()
+            if value and not _label_key(value):
+                return key, value
+    return None
+
+
+def extract_layout_fields(page, rect=None) -> Dict[str, str]:
+    """Layout-adaptive card reader: finds labelled fields wherever the design puts the value.
+
+    Handles, without per-insurer code:
+      * labels in a header row with values on the row below (column-matched by x position),
+      * "Label : value" in one cell, and label / value as neighbouring cells on one line,
+      * letter-spaced text ("F e m a l e"), extra spaces and punctuation around labels.
+    The first value found for a field wins. Returns {field: value}.
+    """
+    try:
+        words = page.get_text("words", clip=rect)
+    except Exception:
+        return {}
+    rows = [(y, _line_cells(ws)) for y, ws in _group_line_words(words)]
+    fields: Dict[str, str] = {}
+
+    def put(key, val):
+        val = " ".join((val or "").split()).strip(" :-#")
+        if key and val and key not in fields:
+            fields[key] = val
+
+    for i, (y, cells) in enumerate(rows):
+        if not cells:
+            continue
+        keys = [_label_key(t) for _, t in cells]
+        if all(keys):
+            # Header row: values are on the next row, in the same columns.
+            if i + 1 >= len(rows):
+                continue
+            vy, vcells = rows[i + 1]
+            if vy - y > _VALUE_ROW_GAP or all(_label_key(t) for _, t in vcells):
+                continue
+            cols = sorted(zip((x for x, _ in cells), keys))
+            values: Dict[str, List[str]] = {}
+            for vx, vtext in vcells:
+                key = cols[0][1]
+                for hx, hkey in cols:
+                    if hx <= vx + 4.0:
+                        key = hkey
+                values.setdefault(key, []).append(vtext)
+            for key, parts in values.items():
+                put(key, " ".join(parts))
+            continue
+        # Same-line layouts: "Label : value" or [Label][value] cells.
+        j = 0
+        while j < len(cells):
+            text = cells[j][1]
+            key = keys[j]
+            if key and j + 1 < len(cells) and not keys[j + 1]:
+                put(key, cells[j + 1][1])
+                j += 2
+                continue
+            inline = _split_inline(text)
+            if inline:
+                put(*inline)
+            j += 1
+    return fields
+
+
+extract_stacked_fields = extract_layout_fields  # older name
+
+
+def stacked_member(fields: Dict[str, str], emp_id: Optional[str], policy_no: Optional[str]) -> Optional[CardMetadata]:
+    name = fields.get("name")
+    if not name:
+        return None
+    ptype = fields.get("policy_type", "")
+    return CardMetadata(
+        emp_id=emp_id or "UNKNOWN",
+        name=" ".join(name.split()).upper(),
+        policy_no=policy_no or "UNKNOWN",
+        policy_type="TOPUP" if is_topup_text(ptype) else "BASE",
+        card_no=fields.get("card_no"),
+        relationship=(fields.get("relationship") or "SELF").upper(),
+        valid_up_to=fields.get("end_date"),
+        company_name=(fields.get("company_name") or "").upper() or None,
+    )
+
+
+def _layout_emp_id(fields: Dict[str, str]) -> Optional[str]:
+    raw = (fields.get("emp_id") or "").split()
+    if not raw:
+        return None
+    cand = _clean_eid(raw[0])
+    return cand if is_valid_eid(cand) and re.fullmatch(r"[A-Z0-9][A-Z0-9/_\-]*", cand) else None
+
+
+def _apply_layout_fields(fields, eid, pol, comp, members):
+    """Fill what the text regexes missed from the layout reader. A labelled Employee ID from the
+    layout reader wins over a guessed one; the regex result is kept when the two agree or the
+    layout has none."""
+    if not fields:
+        return eid, pol, comp, members
+    lay_eid = _layout_emp_id(fields)
+    if lay_eid:
+        eid = lay_eid
+    lay_pol = (fields.get("policy_no") or "").replace(" ", "").upper()
+    if lay_pol and any(ch.isdigit() for ch in lay_pol) and not (pol and any(ch.isdigit() for ch in pol)):
+        pol = lay_pol
+    if not comp and fields.get("company_name"):
+        comp = fields["company_name"].upper()
+    if not members:
+        m = stacked_member(fields, eid, pol)
+        if m is not None:
+            members = [m]
+    return eid, pol, comp, members
 
 
 # --- CARD BOUNDARY DETECTION ---
@@ -234,7 +434,7 @@ def extract_enhanced_ecard_metadata(spatial_text, raw_text=""):
     pol_patterns = [
         r"\bPOLICY\s*(?:NO|NUMBER)\b\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]*\d[A-Za-z0-9\/\-_]*)",
         r"MASTER\s*POLICY\s*NO\.?\s*[:\-]?\s*([A-Za-z0-9\/\-_]*\d[A-Za-z0-9\/\-_]*)",
-        r"\b(?:GHI|OG|POL)[\w\/\-_]+\b",
+        r"\b(?:GHI|OG|POL)[\w\/\-_]*\d[\w\/\-_]*\b",
         r"\b\d{1,4}\-\d{1,4}\-\d{1,4}\-\d{4,10}\-\d{1,4}\b",
     ]
     for pat in pol_patterns:
@@ -524,6 +724,14 @@ def scan_document(
             raw_text = page.get_text("text", clip=rect)
             eid, pol, comp, members, card_nos = extract_enhanced_ecard_metadata(spatial_text, raw_text)
             ident = extract_card_identity(f"{spatial_text}\n{raw_text}")
+            # Layout-adaptive reader: catches designs where the value is not next to its label
+            # (e.g. ICICI's Dec 2026 format prints labels in one row and values in the row below).
+            layout = extract_layout_fields(page, rect)
+            eid, pol, comp, members = _apply_layout_fields(layout, eid, pol, comp, members)
+            if layout.get("card_no") and not ident["card_no"]:
+                ident["card_no"] = norm_card_no(layout["card_no"]) or None
+            if layout.get("name") and not ident["member_name"]:
+                ident["member_name"] = _clean_person_name(layout["name"])
             if ident["card_no"]:
                 card_nos = [ident["card_no"]] + list(card_nos)
 
@@ -712,6 +920,8 @@ def build_family_zip(
             else:
                 pdf_bytes = merge_unit_files([u.path for u in members_units])
             metadata = [m for u in members_units for m in (u.members or [])]
+            # the employee (SELF) first, so file names use the employee's name, not a dependant's
+            metadata.sort(key=lambda m: 0 if str(getattr(m, "relationship", "") or "").upper() in ("SELF", "EMPLOYEE") else 1)
             topup = any(u.is_topup for u in members_units)
             first = members_units[0]
             if has_eid:

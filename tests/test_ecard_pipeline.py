@@ -62,6 +62,50 @@ def make_bajaj_style(path, cards):
     doc.close()
 
 
+def _spaced(page, x, y, text, fontsize=6):
+    """Draw text letter by letter, like the Dec 2026 ICICI e-cards ("F e m a l e")."""
+    for word in text.split():
+        for ch in word:
+            page.insert_text((x, y), ch, fontsize=fontsize)
+            x += fitz.get_text_length(ch, fontsize=fontsize) + 0.8
+        x += 3.0
+
+
+def make_icici_2026(path, pages):
+    """Labels in a header row, values letter-spaced on the row below, 3 cards per A4 page.
+    pages: list of pages, each a list of (name, emp_id, relationship, uhid)."""
+    art = _card_art()
+    doc = fitz.open()
+    for cards in pages:
+        page = doc.new_page(width=595, height=840)
+        for i, (name, eid, rel, uhid) in enumerate(cards):
+            top = 37 + i * 203
+            page.insert_image(fitz.Rect(27, top, 295, top + 185), stream=art)
+            page.insert_image(fitz.Rect(300, top, 568, top + 185), stream=art)
+            y = top + 47
+            rows = [
+                ([(59, "Company Name")], [(59, "ACME WIDGETS PRIVATE LIMITED")]),
+                ([(59, "Insured Name")], [(59, name)]),
+                ([(59, "Policy Number"), (145, "Start Date"), (216, "End Date")],
+                 [(59, "100011112222/0001"), (145, "06/Sep/2026"), (216, "05/Sep/2027")]),
+                ([(59, "Employee ID"), (146, "Date of Birth"), (216, "Gender")],
+                 [(59, eid), (146, "01/Jan/1990"), (216, "Male")]),
+                ([(59, "Relationship"), (146, "Policy Type")], [(59, rel), (146, "Base Policy")]),
+                ([(70, "Member ID/ UHID")], [(70, uhid)]),
+            ]
+            for labels, values in rows:
+                for x, t in labels:
+                    page.insert_text((x, y), t, fontsize=6)
+                for x, t in values:
+                    if any(ch.isdigit() for ch in t):
+                        page.insert_text((x, y + 8), t, fontsize=6)
+                    else:
+                        _spaced(page, x, y + 8, t)
+                y += 19
+    doc.save(path)
+    doc.close()
+
+
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -231,6 +275,50 @@ class PipelineTests(unittest.TestCase):
         with fitz.open(path) as doc:
             units, _ = ep.scan_document(doc, "bajaj.pdf", self.ws, tracker_map={"3186040168185104 0001": "EMP77"})
         self.assertEqual(units[0].emp_id, "EMP77")
+
+    # --- layout-adaptive reader (ICICI Dec 2026 format and other designs) ---
+    def test_icici_2026_labels_above_values(self):
+        path = os.path.join(self.tmp, "icici26.pdf")
+        make_icici_2026(path, [
+            [("RAVI TEJA", "2336", "Daughter", "100000000084"),
+             ("SITA DEVI", "3412", "Spouse", "100000000086"),
+             ("ARJUN K", "3412", "Son", "100000000088")],
+            [("KIRAN KUMAR", "3412", "Self", "100000000085")],
+        ])
+        with fitz.open(path) as doc:
+            units, _ = ep.scan_document(doc, "icici26.pdf", self.ws)
+        self.assertEqual([u.emp_id for u in units], ["2336", "3412", "3412", "3412"])
+        self.assertTrue(all(u.policy_no == "100011112222/0001" for u in units))
+        self.assertEqual(units[0].company_name, "ACME WIDGETS PRIVATE LIMITED")
+        self.assertEqual(units[1].members[0].relationship, "SPOUSE")
+        self.assertEqual(units[0].card_no, "100000000084")
+        written, unmapped, pages, _ = self._zip(units)
+        self.assertEqual(written, 2)
+        self.assertEqual(unmapped, [])
+
+    def test_layout_reader_letter_spaced_and_columns(self):
+        doc = fitz.open(); page = doc.new_page(width=595, height=300)
+        page.insert_text((59, 50), "Employee ID", fontsize=6); page.insert_text((146, 50), "Gender", fontsize=6)
+        page.insert_text((59, 58), "EMP0042", fontsize=6); _spaced(page, 146, 58, "Female")
+        f = ep.extract_layout_fields(page)
+        self.assertEqual(f["emp_id"], "EMP0042")
+        self.assertEqual(f["gender"], "Female")
+
+    def test_layout_reader_inline_and_neighbour_cells(self):
+        doc = fitz.open(); page = doc.new_page(width=595, height=300)
+        page.insert_text((40, 50), "EMPLOYEE  CODE : AB12345", fontsize=8)   # inline, odd spacing
+        page.insert_text((40, 70), "Relation ship", fontsize=8)               # split label
+        page.insert_text((200, 70), "Spouse", fontsize=8)                     # value in the next cell
+        page.insert_text((40, 90), "Polcy Numbr", fontsize=8)                 # misspelt label
+        page.insert_text((200, 90), "OG-26-1234-5678", fontsize=8)
+        f = ep.extract_layout_fields(page)
+        self.assertEqual(f["emp_id"], "AB12345")
+        self.assertEqual(f["relationship"], "Spouse")
+        self.assertEqual(f["policy_no"], "OG-26-1234-5678")
+
+    def test_word_policy_is_not_a_policy_number(self):
+        _, pol, _, _, _ = ep.extract_enhanced_ecard_metadata("Policy Type Base Policy", "")
+        self.assertIsNone(pol)
 
     def test_stale_workspaces_purged(self):
         old = ep.BatchWorkspace(base_dir=self.tmp)
